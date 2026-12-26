@@ -2565,6 +2565,8 @@ pub struct Settings {
     pub dock_preview_close_ms: u16,
     /// Hover previews open closer to the Dock's glass (off by default).
     pub dock_preview_near: bool,
+    /// Resting the pointer on a window's card in the hover preview shows that window at full size where it stands (off by default).
+    pub dock_preview_full: bool,
     /// Apps never shown in the dock: program file names or app names, separated by commas (the same request).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub dock_ignored_apps: String,
@@ -3419,6 +3421,7 @@ impl Default for Settings {
             dock_preview_size: 100,
             dock_preview_close_ms: 300,
             dock_preview_near: false,
+            dock_preview_full: false,
             dock_ignored_apps: String::new(),
             dock_fullscreen_ignored_apps: String::new(),
             dock_search: DockSearch::Field,

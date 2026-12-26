@@ -22,6 +22,9 @@
 //! runs from there. Closed, nothing runs. There is no easing: DWM draws the pictures at full strength, so a fading card would show its
 //! picture first.
 //!
+//! A WINDOW AT FULL SIZE (`dock_preview_full`, off by default): the same 100 ms look sees which card the pointer rests on and shows that
+//! window where it stands, under the preview and the dock (`rf_win::dock::full_preview`, the timing is `preview::FullRest`).
+//!
 //! THE WINDOWS OF THE APP are held as `winops::WinRef` (handle and process), taken when the pointer comes onto the icon: a card is
 //! drawn, activated or closed only while its handle still belongs to the process it was seen in.
 
@@ -33,10 +36,11 @@ use std::time::{Duration, Instant};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_ui::FluentBuilder as _;
+use rf_win::dock::full_preview::FullPreview;
 use rf_win::dock::island;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
-use rf_win::dock::preview::{self, Input, Layout, Machine, Output};
+use rf_win::dock::preview::{self, FullRest, Input, Layout, Machine, Output};
 use rf_win::dock::winops::{self, WinRef};
 use rf_win::dock::{DockApp, DockItem};
 use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet, probe_size};
@@ -96,6 +100,9 @@ struct PreviewHost {
     basis: Option<(f32, Rect, i32)>,
     /// Each app's windows in the order they were first seen (`preview::keep_order`): the cards keep their places.
     orders: std::collections::HashMap<String, Vec<isize>>,
+    /// The window of the card the pointer rests on, at full size: which one, and its pop-up.
+    full_rest: FullRest<WinRef>,
+    full: FullPreview,
 }
 
 impl Global for PreviewHost {}
@@ -121,6 +128,8 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
             generation: 0,
             basis: None,
             orders: std::collections::HashMap::new(),
+            full_rest: FullRest::default(),
+            full: FullPreview::default(),
         });
     }
     cx.global_mut::<PreviewHost>()
@@ -464,6 +473,8 @@ fn hide_begin(cx: &mut App) -> Option<(WindowHandle<PreviewView>, isize)> {
     h.shown = false;
     h.generation += 1;
     h.looker = None;
+    h.full_rest = FullRest::default();
+    h.full.hide();
     Some((handle, hwnd))
 }
 
@@ -520,6 +531,7 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
             return false;
         }
     }
+    look_full(cx);
     // the windows that are gone: the list shrinks and the preview is made again from it
     let host = host_g(cx);
     let before = host.refs.len();
@@ -533,6 +545,33 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
     }
     show_now(key, Instant::now(), cx);
     false
+}
+
+/// The window of the card under the pointer at full size, once the pointer has rested on it, and gone again once it left the cards.
+fn look_full(cx: &mut App) {
+    let on = cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_full);
+    let Some(h) = cx.try_global::<PreviewHost>() else { return };
+    let (rect, scale) = (h.rect, h.basis.map_or(1.0, |b| b.0));
+    let Some((handle, preview_hwnd)) = h.made.as_ref().map(|m| (m.handle, m.hwnd)) else { return };
+    let pointer = geo::cursor().map(|(x, y)| ((x - rect.left) as f32 / scale, (y - rect.top) as f32 / scale));
+    let card = pointer.filter(|_| on).and_then(|p| handle.update(cx, |v, _, _| v.window_at(p)).ok().flatten());
+    let mut under = host::island_hwnds(cx);
+    under.push(preview_hwnd);
+    let h = host_g(cx);
+    if !on {
+        h.full_rest = FullRest::default();
+        h.full.hide();
+        return;
+    }
+    let now = h.t0.elapsed().as_millis() as u64;
+    let Some(win) = h.full_rest.look(now, card).filter(|w| w.is_still()) else {
+        h.full.hide();
+        return;
+    };
+    // (a window without a picture is asked for again at the next look: a call or two, and only while the pointer is on its card)
+    if h.full.showing() != Some(win.hwnd) {
+        h.full.show(win.hwnd, &under);
+    }
 }
 
 /// A card was clicked: its window is brought forward with the switcher's activation sequence (it may wait up to a quarter of a second
@@ -700,6 +739,11 @@ impl PreviewView {
         self.icon = None;
         self.icon_small = None;
         cx.notify();
+    }
+
+    /// The window of the card at this point (logical px in the preview's window).
+    fn window_at(&self, point: (f32, f32)) -> Option<WinRef> {
+        self.layout.card_at(point).and_then(|i| self.cards.get(i)).map(|c| c.win)
     }
 
     fn hover_card(&mut self, i: usize, on: bool, cx: &mut Context<Self>) {
@@ -878,6 +922,14 @@ mod tests {
         let custom = crate::settings::Settings { dock_preview_close_ms: 400, ..Default::default() };
         let back = crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&custom).unwrap()).unwrap();
         assert_eq!(back.dock_preview_close_ms, 400, "custom close delay survives a save and a load");
+    }
+
+    #[test]
+    fn the_full_size_window_is_off_until_asked_for() {
+        assert!(!crate::settings::Settings::default().dock_preview_full);
+        assert!(!crate::settings::Settings::parse_lenient_pub("theme = \"dark\"\n").unwrap().dock_preview_full, "a file from before it: off");
+        let on = crate::settings::Settings { dock_preview_full: true, ..Default::default() };
+        assert!(crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_preview_full, "on survives a save and a load");
     }
 
     #[test]

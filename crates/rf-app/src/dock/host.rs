@@ -945,6 +945,11 @@ pub fn is_island_window(hwnd: isize, cx: &App) -> bool {
     cx.try_global::<Host>().is_some_and(|h| h.docks.iter().any(|d| d.placed.iter().any(|p| p.hwnd == hwnd)))
 }
 
+/// The windows of every island, on every monitor.
+pub fn island_hwnds(cx: &App) -> Vec<isize> {
+    cx.try_global::<Host>().map(|h| h.docks.iter().flat_map(|d| d.placed.iter().map(|p| p.hwnd)).collect()).unwrap_or_default()
+}
+
 /// The middle island's view of the dock on this monitor.
 pub(super) fn middle_island_on(mon: MonId, cx: &App) -> Option<Entity<MiddleIsland>> {
     cx.try_global::<Host>()?.dock(mon)?.middle.clone()

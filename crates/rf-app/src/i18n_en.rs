@@ -2993,6 +2993,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Önizleme boyutu", "Preview size"),
     ("Önizleme kapanma gecikmesi", "Preview close delay"),
     ("İmleç simgeden veya önizlemeden ayrıldıktan sonra önizlemenin ne kadar açık kalacağı.", "How long the preview stays after the pointer leaves the icon or the preview."),
+    ("Önizlemede pencereyi tam boyutta göster", "Show the window at full size from its preview"),
+    ("Fare bir pencere önizlemesinin üzerinde bir an bekleyince o pencere, Windows görev çubuğundaki gibi, kendi yerinde ve tam boyutta görünür. Pencere öne gelmez; fare ayrılınca görüntü kapanır.", "Resting the pointer on a window's preview shows that window at full size where it stands, as the Windows taskbar does. The window is not brought to the front, and the picture goes when the pointer leaves."),
     ("Önizlemeyi Dock'a yaklaştır", "Preview closer to the Dock"),
     ("Pencere önizlemeleri Dock'un hemen üstünde, büyüyen simgeye değmeden açılır. Kapalıyken diğer açılır pencereler kadar yukarıda durur.", "Window previews open just above the Dock, clear of the growing icon. When off, they stand as high as the other pop-ups."),
     ("Her zaman klasik Windows menüsü", "Always the classic Windows menu"),

@@ -38,6 +38,7 @@
 //! | `startdrag` | drag and drop in the Start panel: click or drag from the distance moved, which drop slot / the dock's island / elsewhere a point is over, what each kind of item may be dropped on, the order of the pins after a drop, the slide of the tiles that make room, an app's shortcut in the Start menu's folders and the copy a drag carries, an app as a pin of the dock | all of it |
 //! | `appmenu` | the app menu (right click on an icon): the jump-list sections, the fixed rows (name, pin / unpin, close), the keyboard's walk through them, the height | all of it |
 //! | `preview` | the hover previews: dwell / swap / grace timing of a pointer on running apps' icons, where a pop-up above an icon goes, the cards' grid | all of it |
+//! | `full_preview` | a window at its full size where it stands, while the pointer rests on its card in a hover preview | where the picture goes |
 //! | `ownpins` | the dock's OWN pin list (`dock-pins.json`): seeded once from the taskbar's pins at the first pin / unpin from the dock's menu, Windows' stores never written | all of it |
 //! | `winops` | a window's title, minimised or not, a posted request to close it | - |
 //! | `tray_order` | the tray strip's order and hidden set (`tray-order.json`): an icon is known by its GUID or its program and id, never by its tip; the file form | all of it |
@@ -87,6 +88,7 @@ pub mod corners;
 pub mod covered;
 pub mod dragkeys;
 pub mod empty_spot;
+pub mod full_preview;
 pub mod fullscreen;
 pub mod gaps;
 pub mod ghost;

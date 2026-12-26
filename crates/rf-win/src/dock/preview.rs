@@ -597,6 +597,53 @@ impl Layout {
     }
 }
 
+/// How long the pointer rests on a card before its window is shown at full size (`Settings::dock_preview_full`).
+pub const FULL_REST_MS: u64 = 400;
+/// How long the pointer may be on no card before the full-size window goes: longer than the way across the gap between two cards.
+pub const FULL_LEAVE_MS: u64 = 200;
+
+/// Which card's window is shown at full size, from the card under the pointer at each look. The first one waits for the pointer to
+/// rest; while one is shown the next card's takes its place at once.
+#[derive(Clone, Copy, Debug)]
+pub struct FullRest<K> {
+    resting: Option<(K, u64)>,
+    left_at: Option<u64>,
+    shown: Option<K>,
+}
+
+impl<K> Default for FullRest<K> {
+    fn default() -> Self {
+        FullRest { resting: None, left_at: None, shown: None }
+    }
+}
+
+impl<K: Copy + PartialEq> FullRest<K> {
+    /// The pointer is on `card` at `now` (ms): the one to show from now on, if any.
+    pub fn look(&mut self, now: u64, card: Option<K>) -> Option<K> {
+        match card {
+            Some(k) => {
+                self.left_at = None;
+                let since = match self.resting {
+                    Some((on, since)) if on == k => since,
+                    _ => now,
+                };
+                self.resting = Some((k, since));
+                if self.shown.is_some() || now.saturating_sub(since) >= FULL_REST_MS {
+                    self.shown = Some(k);
+                }
+            }
+            None => {
+                self.resting = None;
+                let left = *self.left_at.get_or_insert(now);
+                if now.saturating_sub(left) >= FULL_LEAVE_MS {
+                    self.shown = None;
+                }
+            }
+        }
+        self.shown
+    }
+}
+
 /// An app's windows in the order they were first seen, whatever order they are listed in now (the list follows which window was in
 /// front last, so the cards changed places every time another window of the app was used). `remembered` is the app's order so far:
 /// windows that are gone leave it, new ones join at its end in the order given. Returns the windows of `now` in that order.
@@ -618,6 +665,29 @@ pub fn to_device(r: [f32; 4], scale: f32) -> Rect {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_window_is_shown_at_full_size_after_a_rest_and_the_next_card_s_at_once() {
+        use super::{FULL_LEAVE_MS, FULL_REST_MS, FullRest};
+        let mut r = FullRest::default();
+        assert_eq!(r.look(0, Some(1)), None);
+        assert_eq!(r.look(FULL_REST_MS - 1, Some(1)), None, "not rested long enough");
+        assert_eq!(r.look(FULL_REST_MS, Some(1)), Some(1));
+        assert_eq!(r.look(FULL_REST_MS + 100, None), Some(1), "crossing the gap between two cards");
+        assert_eq!(r.look(FULL_REST_MS + 200, Some(2)), Some(2), "the next card does not wait");
+        assert_eq!(r.look(1_000, None), Some(2));
+        assert_eq!(r.look(1_000 + FULL_LEAVE_MS, None), None, "left");
+        assert_eq!(r.look(1_300, Some(2)), None, "a new rest begins");
+    }
+
+    #[test]
+    fn a_pointer_that_wanders_over_the_cards_shows_nothing() {
+        use super::{FULL_REST_MS, FullRest};
+        let mut r = FullRest::default();
+        for i in 0..10u64 {
+            assert_eq!(r.look(i * (FULL_REST_MS / 2), Some(i % 2)), None);
+        }
+    }
 
     #[test]
     fn the_room_above_the_dock_follows_how_far_its_icons_grow() {
