@@ -22,6 +22,7 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_VISIBLE, DwmUpdateThumbnailProperties,
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, UpdateWindow};
@@ -220,6 +221,21 @@ fn alpha(percent: u8) -> u8 {
     ((u32::from(percent.min(100)) * 255 + 50) / 100) as u8
 }
 
+/// Places a picture of the WHOLE window in `at`, a rectangle of the window's own size. Without being asked for a part, DWM gives only
+/// the primary monitor's part of the desktop window, which spans every monitor: drawn over all of them it was stretched, icons and all.
+fn place_whole(thumb: isize, at: Rect) -> bool {
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE,
+        rcDestination: RECT { left: at.left, top: at.top, right: at.right, bottom: at.bottom },
+        rcSource: RECT { left: 0, top: 0, right: at.width(), bottom: at.height() },
+        opacity: 255,
+        fVisible: true.into(),
+        fSourceClientAreaOnly: false.into(),
+    };
+    // SAFETY: a thumbnail registered by the caller, and a struct that outlives the call
+    unsafe { DwmUpdateThumbnailProperties(thumb, &props) }.is_ok()
+}
+
 /// The picture of the desktop over every other window.
 #[derive(Default)]
 struct Fade {
@@ -256,7 +272,7 @@ impl Fade {
                 .then(|| Dwm.register(hwnd, desktop.0 as isize).map_err(|e| log::debug!("dock: no picture of the desktop: {e:#}")).ok())
                 .flatten()
                 .filter(|&t| {
-                    let placed = Dwm.place(t, Rect::new(r.left - x, r.top - y, r.right - x, r.bottom - y)).is_ok();
+                    let placed = place_whole(t, Rect::new(r.left - x, r.top - y, r.right - x, r.bottom - y));
                     if !placed {
                         Dwm.unregister(t);
                     }
