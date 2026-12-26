@@ -120,6 +120,8 @@ pub(crate) enum Control {
     Pick(fn(&Settings) -> u8, fn(&mut Settings, u8), fn() -> Vec<(u8, String)>),
     /// A wider number from a short list (a dropdown): the hover preview's close delay in ms (issue 6202).
     PickU16(fn(&Settings) -> u16, fn(&mut Settings, u16), fn() -> Vec<(u16, String)>),
+    /// A number with a unit: a few to pick (a dropdown), or any one written in a window, up to the unit's limit.
+    Written(Unit, fn(&Settings) -> u16, fn(&mut Settings, u16), fn() -> Vec<(u16, String)>),
     /// A colour, `#RRGGBB`, or empty for the look's own: a few to click and one's own written in a window (as the accent colour).
     Color(fn(&Settings) -> &str, fn(&mut Settings, String)),
     /// Custom image path for the dock's Start button (Browse + Reset).
@@ -128,6 +130,13 @@ pub(crate) enum Control {
     Program(fn(&Settings) -> &str, fn(&mut Settings, String)),
     /// Custom left-island width in dock units (`0.0`: automatic; Reset returns to automatic).
     LeftWidth(fn(&Settings) -> f32, fn(&mut Settings, f32)),
+}
+
+/// What the number of a [`Control::Written`] counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unit {
+    Millis,
+    Percent,
 }
 
 /// One setting of the page.
@@ -919,6 +928,36 @@ fn apps_rows() -> Vec<Entry> {
             t!("Önizlemede pencereyi tam boyutta göster"),
             Some(t!("Fare bir pencere önizlemesinin üzerinde bir an bekleyince o pencere, Windows görev çubuğundaki gibi, kendi yerinde ve tam boyutta görünür. Pencere öne gelmez; fare ayrılınca görüntü kapanır.")),
             Control::Switch(|s| s.dock_preview_full, |s, v| s.dock_preview_full = v),
+        ),
+        e(
+            "dock-preview-full-ms",
+            "dock_preview_full_ms",
+            Apps,
+            dock,
+            L::Timer,
+            t!("Tam boyutlu önizlemenin hızı"),
+            Some(t!("Farenin bir pencere önizlemesinin üzerinde ne kadar bekleyince pencerenin tam boyutta görüneceği.")),
+            Control::Written(Unit::Millis, |s| s.dock_preview_full_ms, |s, v| s.dock_preview_full_ms = v, preview_full_choices),
+        ),
+        e(
+            "dock-preview-full-border",
+            "dock_preview_full_border",
+            Apps,
+            dock,
+            L::Square,
+            t!("Tam boyutlu önizlemeye çerçeve çiz"),
+            Some(t!("Tam boyutta gösterilen pencerenin kenarı vurgu rengiyle çizilir.")),
+            Control::Switch(|s| s.dock_preview_full_border, |s, v| s.dock_preview_full_border = v),
+        ),
+        e(
+            "dock-preview-full-fade",
+            "dock_preview_full_fade",
+            Apps,
+            dock,
+            L::AppWindow,
+            t!("Önizleme sırasında diğer pencerelerin saydamlığı"),
+            Some(t!("Bir pencere tam boyutta gösterilirken diğer pencerelerin arkasından masaüstünün ne kadar görüneceği. %100'de yalnızca masaüstü kalır.")),
+            Control::Written(Unit::Percent, |s| s.dock_preview_full_fade, |s, v| s.dock_preview_full_fade = v, preview_fade_choices),
         ),
         e(
             "dock-preview-middle-close",
@@ -1860,6 +1899,7 @@ fn value_words(e: &Entry, s: &Settings) -> Option<String> {
         Control::MaximizedBackdrop(get, _) => label_of(maximized_backdrop_choices(), get(s)),
         Control::Pick(get, _, choices) => label_of(choices(), get(s)),
         Control::PickU16(get, _, choices) => label_of(choices(), get(s)),
+        Control::Written(unit, get, _, choices) => Some(written_label(unit, &choices(), get(s))),
         Control::AppsWhere(get, _) => label_of(apps_where_choices(), get(s)),
         Control::Search(get, _) => label_of(search_choices(), get(s)),
         Control::Color(get, _) => Some(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
@@ -1896,7 +1936,7 @@ fn reset_entry(e: &Entry, s: &mut Settings) {
         Control::Magnify(get, set) => set(s, get(&d)),
         Control::MaximizedBackdrop(get, _) => s.set_dock_maximized_backdrop(get(&d)),
         Control::Pick(get, set, _) => set(s, get(&d)),
-        Control::PickU16(get, set, _) => set(s, get(&d)),
+        Control::PickU16(get, set, _) | Control::Written(_, get, set, _) => set(s, get(&d)),
         Control::AppsWhere(get, set) => set(s, get(&d)),
         Control::Search(get, set) => set(s, get(&d)),
         Control::City(get, set) | Control::Apps(get, set) | Control::Calendar(get, set) | Control::Color(get, set) | Control::StartIcon(get, set) | Control::Program(get, set) => {
@@ -2016,6 +2056,84 @@ fn preview_close_choices() -> Vec<(u16, String)> {
         .into_iter()
         .map(|n| (n, if n == default { format!("{n} ms ({})", t!("Varsayılan")) } else { format!("{n} ms") }))
         .collect()
+}
+
+/// How long the pointer rests on a window's card before the window is shown at full size (`Settings::dock_preview_full_ms`).
+fn preview_full_choices() -> Vec<(u16, String)> {
+    let named = |n: u16, name: &str| (n, format!("{n} ms ({name})"));
+    vec![(0, t!("Hemen").into()), named(200, t!("Hızlı")), named(rf_win::dock::preview::FULL_REST_MS as u16, t!("Varsayılan")), named(800, t!("Yavaş")), named(1500, t!("Çok yavaş"))]
+}
+
+/// How see-through the other windows are while one is shown at full size (`Settings::dock_preview_full_fade`).
+fn preview_fade_choices() -> Vec<(u16, String)> {
+    std::iter::once((0, t!("Kapalı").to_string())).chain([25u16, 50, 75, 90, 100].map(|n| (n, Unit::Percent.text(n)))).collect()
+}
+
+impl Unit {
+    /// The largest number that can be written.
+    fn max(self) -> u16 {
+        match self {
+            Unit::Millis => rf_win::dock::preview::FULL_REST_MAX_MS as u16,
+            Unit::Percent => 100,
+        }
+    }
+
+    fn text(self, v: u16) -> String {
+        match self {
+            Unit::Millis => format!("{v} ms"),
+            Unit::Percent => format!("{v}%"),
+        }
+    }
+
+    /// What to write, in the window that asks for it and when it was something else.
+    fn hint(self) -> &'static str {
+        match self {
+            Unit::Millis => t!("0 ile 10000 arasında bir tam sayı yazın (milisaniye)."),
+            Unit::Percent => t!("0 ile 100 arasında bir tam sayı yazın (yüzde)."),
+        }
+    }
+}
+
+/// A number as its control shows it: the choice's own words, or the number with its unit.
+fn written_label(unit: Unit, choices: &[(u16, String)], v: u16) -> String {
+    choices.iter().find(|(c, _)| *c == v).map_or_else(|| unit.text(v), |(_, l)| l.clone())
+}
+
+/// What a number written by hand saves ("250", "250 ms", "%35"), or what to tell the user.
+fn written_answer(unit: Unit, text: &str) -> Result<u16, String> {
+    let t = text.trim().to_ascii_lowercase();
+    let number = match unit {
+        Unit::Millis => t.strip_suffix("ms"),
+        Unit::Percent => t.strip_suffix('%').or_else(|| t.strip_prefix('%')),
+    };
+    number.unwrap_or(&t).trim().parse::<u16>().ok().filter(|n| *n <= unit.max()).ok_or_else(|| unit.hint().to_string())
+}
+
+/// The list of numbers with "Custom…" at its end, which asks for any other.
+fn written_picker(id: &'static str, p: &Palette, title: &'static str, unit: Unit, current: u16, choices: Vec<(u16, String)>, set: fn(&mut Settings, u16)) -> AnyElement {
+    use crate::select_box::{Choice, select_box};
+    select_box(id, p, written_label(unit, &choices, current), move |_| {
+        let own = !choices.iter().any(|(v, _)| *v == current);
+        let mut list: Vec<Choice> = choices.iter().map(|&(v, ref l)| Choice::new(l.clone(), v == current, move |_, cx| settings::update(cx, |s| set(s, v)))).collect();
+        list.push(Choice::new(t!("Özel…"), own, move |window, cx| {
+            crate::prompt::show(
+                title,
+                Some(unit.hint().to_string()),
+                Some((current.to_string(), String::new())),
+                vec![
+                    crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                        let v = written_answer(unit, &text.unwrap_or_default())?;
+                        settings::update(cx, move |s| set(s, v));
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        }));
+        list
+    })
 }
 
 /// What the style's dropdown writes: one bar while the backdrop is off also picks the merged glass, so the bar shows at once (the
@@ -2264,6 +2382,7 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::PickU16(get, set, choices) => {
             dropdown(e.id, p, get(s), choices(), set)
         }
+        Control::Written(unit, get, set, choices) => written_picker(e.id, p, e.title, unit, get(s), choices(), set),
         Control::AppsWhere(get, set) => dropdown(e.id, p, get(s), apps_where_choices(), set),
         Control::Search(get, set) => dropdown(e.id, p, get(s), search_choices(), set),
         Control::Color(get, set) => color_picker(p, get(s), set),
@@ -2469,6 +2588,7 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::MaximizedBackdrop(get, _) => label(maximized_backdrop_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Pick(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
         Control::PickU16(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
+        Control::Written(unit, get, _, choices) => label(written_label(unit, &choices(), get(s))),
         Control::AppsWhere(get, _) => label(apps_where_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Search(get, _) => label(search_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Color(get, _) => label(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
@@ -2732,7 +2852,7 @@ mod tests {
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_full", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_full", "dock_preview_full_ms", "dock_preview_full_border", "dock_preview_full_fade", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
@@ -2866,6 +2986,23 @@ mod tests {
         assert_eq!(Settings::default().dock_left_centre_space, rf_win::dock::layout::LEFT_CENTRE_SPACE as u8);
     }
 
+    #[test]
+    fn a_time_written_by_hand_is_any_whole_number_of_ms_up_to_the_limit() {
+        use super::{Unit, preview_fade_choices, preview_full_choices, written_answer, written_label};
+        for (text, ms) in [("250", 250), (" 37 ms ", 37), ("0", 0), ("10000MS", 10_000)] {
+            assert_eq!(written_answer(Unit::Millis, text), Ok(ms), "{text}");
+        }
+        for text in ["", "ms", "-5", "1.5", "10001", "70000", "fast"] {
+            assert!(written_answer(Unit::Millis, text).is_err(), "{text}");
+        }
+        assert_eq!(written_label(Unit::Millis, &preview_full_choices(), 37), "37 ms", "a time of one's own is shown as it is");
+        for (text, percent) in [("35", 35), ("35 %", 35), ("%35", 35), ("100", 100), ("0", 0)] {
+            assert_eq!(written_answer(Unit::Percent, text), Ok(percent), "{text}");
+        }
+        assert!(written_answer(Unit::Percent, "101").is_err() && written_answer(Unit::Percent, "35 ms").is_err());
+        assert_eq!(written_label(Unit::Percent, &preview_fade_choices(), 35), "35%");
+    }
+
     /// Writes a control once with a value other than the current one.
     fn change_once(e: &Entry, s: &mut Settings) {
         match e.control {
@@ -2875,7 +3012,7 @@ mod tests {
             Control::Magnify(get, set) => set(s, magnify_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::MaximizedBackdrop(get, set) => set(s, maximized_backdrop_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Pick(get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
-            Control::PickU16(get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::PickU16(get, set, choices) | Control::Written(_, get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::AppsWhere(get, set) => set(s, apps_where_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Search(get, set) => set(s, search_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Color(get, set) => {

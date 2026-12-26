@@ -9,6 +9,13 @@
 //! UNDER the dock's islands and the preview (all of them topmost), so it covers the other programs' windows and nothing of the dock.
 //! A minimised window is shown where it would come back to, with the last picture DWM has of it.
 //!
+//! THE HIGHLIGHT (`dock_preview_full_border`): the pop-up is a little larger than the window and filled with the colour, and the
+//! picture stands inside it; around a maximised window there is no room, so its frame lies over the window's own edge.
+//!
+//! THE OTHER WINDOWS SEE-THROUGH (`dock_preview_full_fade`): no window of another program is changed, a crash of ours could leave
+//! it see-through for good. A second pop-up over all monitors, under the first, shows DWM's live picture of the desktop at that
+//! strength: what is seen is the windows with the desktop behind them.
+//!
 //! WHERE IT RUNS: on the UI thread, whose message loop serves the pop-up. None of the calls waits for the other program.
 
 use std::sync::Once;
@@ -17,13 +24,13 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, UpdateWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GWL_EXSTYLE, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HWND_TOPMOST, IsIconic, IsZoomed, LWA_ALPHA,
-    RegisterClassExW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindow, WINDOWPLACEMENT, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HWND_TOPMOST, IsIconic, IsZoomed, LWA_ALPHA,
+    RegisterClassExW, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOWPLACEMENT, WM_ERASEBKGND, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -67,6 +74,32 @@ fn fit(visible: Rect, outer: Rect, source: Option<(i32, i32)>) -> (Rect, Rect) {
     let k = (visible.width() as f32 / w as f32).min(visible.height() as f32 / h as f32);
     let (pw, ph) = (((w as f32 * k).round() as i32).max(1), ((h as f32 * k).round() as i32).max(1));
     whole(Rect::from_xywh(visible.left + (visible.width() - pw) / 2, visible.top + (visible.height() - ph) / 2, pw, ph))
+}
+
+/// How wide the highlight around the window is, at 100 %.
+const FRAME: f32 = 3.0;
+
+/// The pop-up with a frame of `b` px around the picture, from what [`fit`] answered: the pop-up (screen) and the picture's place in
+/// it. `inside`: the frame takes the window's own edge instead of the room around it, and the picture is made smaller by it (a few
+/// pixels in a whole screen). Not cut off with DWM's source rectangle: that is counted from the window's invisible border while the
+/// size DWM tells is without it, and the picture came out 7 px to the right (seen live).
+fn framed(at: Rect, picture: Rect, b: i32, inside: bool) -> (Rect, Rect) {
+    let grow = |r: Rect, by: i32| Rect::new(r.left - by, r.top - by, r.right + by, r.bottom + by);
+    let (outer, inner) = if inside { (at, grow(at, -b)) } else { (grow(at, b), at) };
+    let x = |v: i32| b + (v as f32 * inner.width() as f32 / at.width().max(1) as f32).round() as i32;
+    let y = |v: i32| b + (v as f32 * inner.height() as f32 / at.height().max(1) as f32).round() as i32;
+    (outer, Rect::new(x(picture.left), y(picture.top), x(picture.right), y(picture.bottom)))
+}
+
+/// The frame's width on the monitor `at` is on.
+fn frame_width(at: Rect) -> i32 {
+    let r = RECT { left: at.left, top: at.top, right: at.right, bottom: at.bottom };
+    let (mut x, mut y) = (96u32, 96u32);
+    // SAFETY: writes the two numbers; they stay at 100 % when it fails
+    unsafe {
+        let _ = GetDpiForMonitor(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y);
+    }
+    ((FRAME * x as f32 / 96.0).round() as i32).max(1)
 }
 
 /// Where a minimised window comes back to. `normal` is its restored place in WORKSPACE coordinates (Windows counts them from the work
@@ -125,7 +158,19 @@ fn lowest_topmost(windows: &[isize]) -> Option<HWND> {
     found
 }
 
+/// The pop-ups' procedure. A pop-up is filled with the COLORREF in its user data: the frame's colour, black without one.
 unsafe extern "system" fn full_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        // SAFETY: for this message `wParam` is the device context to fill; the brush is ours and given back
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            let brush = CreateSolidBrush(COLORREF(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32));
+            FillRect(HDC(wp.0 as *mut _), &r, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        return LRESULT(1);
+    }
     // SAFETY: the default procedure, with the message as it arrived
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -141,7 +186,6 @@ fn create() -> Option<isize> {
                 lpfnWndProc: Some(full_proc),
                 hInstance: hinst.into(),
                 lpszClassName: CLASS,
-                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
                 ..Default::default()
             };
             RegisterClassExW(&wc);
@@ -160,10 +204,98 @@ fn create() -> Option<isize> {
     }
 }
 
+/// Shows a placed pop-up. In a call of its own: placed and shown in one, such a pop-up was seen to stay hidden (see
+/// `desktop::cornerpatch`). The fill is painted now, not when the message loop comes to it: the last one would be seen first.
+fn reveal(h: HWND) {
+    // SAFETY: our own window, on its thread
+    unsafe {
+        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(Some(h), None, true);
+        let _ = UpdateWindow(h);
+    }
+}
+
+/// A layered window's opacity for a strength in percent.
+fn alpha(percent: u8) -> u8 {
+    ((u32::from(percent.min(100)) * 255 + 50) / 100) as u8
+}
+
+/// The picture of the desktop over every other window.
+#[derive(Default)]
+struct Fade {
+    hwnd: Option<isize>,
+    /// DWM's handle of the desktop's picture (`None`: there is no desktop window, the pop-up is plain black) while it is shown.
+    shown: Option<Option<isize>>,
+}
+
+impl Fade {
+    /// Shows it directly under `after`; at 0 % it goes.
+    fn show(&mut self, percent: u8, after: HWND) {
+        if percent == 0 {
+            return self.hide();
+        }
+        let hwnd = match self.hwnd {
+            Some(h) => h,
+            None => match create() {
+                Some(h) => *self.hwnd.insert(h),
+                None => return,
+            },
+        };
+        let h = hwnd_of(hwnd);
+        // SAFETY: our own window, on its thread; the rest only reads
+        unsafe {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha(percent), LWA_ALPHA);
+            if self.shown.is_some() {
+                return;
+            }
+            let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+            let (w, tall) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            let desktop = GetShellWindow();
+            let mut r = RECT::default();
+            let thumb = (!desktop.is_invalid() && GetWindowRect(desktop, &mut r).is_ok())
+                .then(|| Dwm.register(hwnd, desktop.0 as isize).map_err(|e| log::debug!("dock: no picture of the desktop: {e:#}")).ok())
+                .flatten()
+                .filter(|&t| {
+                    let placed = Dwm.place(t, Rect::new(r.left - x, r.top - y, r.right - x, r.bottom - y)).is_ok();
+                    if !placed {
+                        Dwm.unregister(t);
+                    }
+                    placed
+                });
+            self.shown = Some(thumb);
+            let _ = SetWindowPos(h, Some(after), x, y, w, tall, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+        reveal(h);
+    }
+
+    fn hide(&mut self) {
+        let Some(thumb) = self.shown.take() else { return };
+        if let Some(h) = self.hwnd {
+            // SAFETY: our own window, on its thread
+            unsafe {
+                let _ = ShowWindow(hwnd_of(h), SW_HIDE);
+            }
+        }
+        if let Some(t) = thumb {
+            Dwm.unregister(t);
+        }
+    }
+}
+
+/// How a window is shown at full size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// The colour (0xRRGGBB) of a frame around the window.
+    pub frame: Option<u32>,
+    /// How see-through the other windows are meanwhile, percent.
+    pub fade: u8,
+}
+
 /// The pop-up. Made at the first picture, kept hidden between pictures, destroyed when dropped.
 #[derive(Default)]
 pub struct FullPreview {
     hwnd: Option<isize>,
+    fade: Fade,
     /// The window shown now, and DWM's handle of its picture.
     shown: Option<(isize, isize)>,
 }
@@ -174,17 +306,17 @@ impl FullPreview {
         self.shown.map(|(source, _)| source)
     }
 
-    /// Shows `source` at its full size where it stands, under every one of `under` (the dock's own windows). False when there is no
-    /// picture of it: nothing is shown then, not even the window shown before.
-    pub fn show(&mut self, source: isize, under: &[isize]) -> bool {
-        let shown = self.try_show(source, under).is_some();
+    /// Shows `source` at its full size where it stands, under every one of `under` (the dock's own windows). False when
+    /// there is no picture of it: nothing is shown then, not even the window shown before.
+    pub fn show(&mut self, source: isize, under: &[isize], look: Look) -> bool {
+        let shown = self.try_show(source, under, look).is_some();
         if !shown {
             self.hide();
         }
         shown
     }
 
-    fn try_show(&mut self, source: isize, under: &[isize]) -> Option<()> {
+    fn try_show(&mut self, source: isize, under: &[isize], look: Look) -> Option<()> {
         let stand = stand_of(source)?;
         let hwnd = match self.hwnd {
             Some(h) => h,
@@ -198,6 +330,12 @@ impl FullPreview {
             Dwm.unregister(thumb);
             return None;
         }
+        let (at, picture) = match look.frame {
+            Some(_) => framed(at, picture, frame_width(at), stand.maximized),
+            None => (at, picture),
+        };
+        // (0xRRGGBB to Windows' 0x00BBGGRR)
+        let fill = look.frame.map_or(0, |c| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16) & 0xFF);
         // the picture before the window's place, so that the black under it is never seen alone
         if let Err(e) = Dwm.place(thumb, picture) {
             log::debug!("dock: cannot place the full-size picture of {source:#x}: {e:#}");
@@ -213,16 +351,19 @@ impl FullPreview {
         unsafe {
             // (Windows 10 has no such attribute and no round corners)
             let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as *const _, size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
+            SetWindowLongPtrW(h, GWLP_USERDATA, fill as isize);
             let after = lowest_topmost(under).unwrap_or(HWND_TOPMOST);
+            // (both go directly under the dock, so the window, placed last, stands over the desktop's picture)
+            self.fade.show(look.fade, after);
             let _ = SetWindowPos(h, Some(after), at.left, at.top, at.width(), at.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            // (shown in a call of its own: placed and shown in one, such a pop-up was seen to stay hidden, see `desktop::cornerpatch`)
-            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         }
+        reveal(h);
         Some(())
     }
 
     /// Takes the picture off the screen. Cheap when nothing is shown.
     pub fn hide(&mut self) {
+        self.fade.hide();
         let Some((_, thumb)) = self.shown.take() else { return };
         if let Some(h) = self.hwnd {
             // SAFETY: our own window, on its thread
@@ -237,7 +378,7 @@ impl FullPreview {
 impl Drop for FullPreview {
     fn drop(&mut self) {
         self.hide();
-        if let Some(h) = self.hwnd.take() {
+        for h in [self.hwnd.take(), self.fade.hwnd.take()].into_iter().flatten() {
             // SAFETY: our own window, on its thread
             unsafe {
                 let _ = DestroyWindow(hwnd_of(h));
@@ -277,6 +418,25 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_stands_around_the_window_and_the_picture_stays_where_it_was() {
+        let (at, picture) = fit(SEEN, OUTER, Some((800, 600)));
+        let (popup, place) = framed(at, picture, 3, false);
+        assert_eq!(popup, Rect::new(104, 47, 910, 653));
+        assert_eq!(place, Rect::new(3, 3, 803, 603), "the window's own place on the screen, 1:1");
+        // a picture with the invisible border: still 1:1, the border (which is see-through) lies on the frame
+        let (at, picture) = fit(SEEN, OUTER, Some((814, 607)));
+        assert_eq!(framed(at, picture, 3, false).1, Rect::new(-4, 3, 810, 610));
+    }
+
+    #[test]
+    fn the_frame_of_a_maximised_window_lies_over_its_edge() {
+        let work = Rect::new(0, 0, 1920, 1040);
+        let (popup, place) = framed(work, Rect::new(0, 0, 1920, 1040), 3, true);
+        assert_eq!(popup, work, "nothing on the next monitor");
+        assert_eq!(place, Rect::new(3, 3, 1917, 1037));
+    }
+
+    #[test]
     fn a_minimised_window_is_shown_where_it_comes_back_to() {
         let (monitor, work) = (Rect::new(0, 0, 1920, 1080), Rect::new(0, 48, 1920, 1080));
         // a bar at the top: the restored place is counted from under it
@@ -288,9 +448,14 @@ mod tests {
     }
 
     #[test]
+    fn a_strength_in_percent_is_the_whole_range_of_a_window_s_opacity() {
+        assert_eq!([alpha(0), alpha(50), alpha(100), alpha(255)], [0, 128, 255, 255]);
+    }
+
+    #[test]
     fn nothing_is_shown_for_a_window_that_is_not_there() {
         let mut p = FullPreview::default();
-        assert!(!p.show(0, &[]));
+        assert!(!p.show(0, &[], Look::default()));
         assert_eq!(p.showing(), None);
         p.hide();
     }

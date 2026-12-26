@@ -22,8 +22,8 @@
 //! runs from there. Closed, nothing runs. There is no easing: DWM draws the pictures at full strength, so a fading card would show its
 //! picture first.
 //!
-//! A WINDOW AT FULL SIZE (`dock_preview_full`, off by default): the same 100 ms look sees which card the pointer rests on and shows that
-//! window where it stands, under the preview and the dock (`rf_win::dock::full_preview`, the timing is `preview::FullRest`).
+//! A WINDOW AT FULL SIZE (`dock_preview_full`, off by default): a card's hover event and the same 100 ms look see which card the pointer
+//! rests on, and after the wait set (`dock_preview_full_ms`) that window is shown where it stands, with a frame and the other windows faded if asked for, under the preview and the dock (`rf_win::dock::full_preview`, the timing is `preview::FullRest`).
 //!
 //! THE WINDOWS OF THE APP are held as `winops::WinRef` (handle and process), taken when the pointer comes onto the icon: a card is
 //! drawn, activated or closed only while its handle still belongs to the process it was seen in.
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use rf_ui::{Icon, IconName as L, tokens::icon};
 use gpui::*;
 use rf_ui::FluentBuilder as _;
-use rf_win::dock::full_preview::FullPreview;
+use rf_win::dock::full_preview::{FullPreview, Look};
 use rf_win::dock::island;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
@@ -103,6 +103,8 @@ struct PreviewHost {
     /// The window of the card the pointer rests on, at full size: which one, and its pop-up.
     full_rest: FullRest<WinRef>,
     full: FullPreview,
+    /// Sleeps until the resting card is due, so that the wait is the one set and not the next 100 ms look after it.
+    full_timer: Option<Task<()>>,
 }
 
 impl Global for PreviewHost {}
@@ -130,6 +132,7 @@ fn host_g(cx: &mut App) -> &mut PreviewHost {
             orders: std::collections::HashMap::new(),
             full_rest: FullRest::default(),
             full: FullPreview::default(),
+            full_timer: None,
         });
     }
     cx.global_mut::<PreviewHost>()
@@ -475,6 +478,7 @@ fn hide_begin(cx: &mut App) -> Option<(WindowHandle<PreviewView>, isize)> {
     h.looker = None;
     h.full_rest = FullRest::default();
     h.full.hide();
+    h.full_timer = None;
     Some((handle, hwnd))
 }
 
@@ -549,8 +553,11 @@ fn look_once(generation: u64, cx: &mut App) -> bool {
 
 /// The window of the card under the pointer at full size, once the pointer has rested on it, and gone again once it left the cards.
 fn look_full(cx: &mut App) {
-    let on = cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_full);
-    let Some(h) = cx.try_global::<PreviewHost>() else { return };
+    let Some(s) = cx.try_global::<Settings>() else { return };
+    let (on, rest) = (s.dock_preview_full, u64::from(s.dock_preview_full_ms).min(preview::FULL_REST_MAX_MS));
+    let look = Look { frame: s.dock_preview_full_border.then(|| accent(s)), fade: s.dock_preview_full_fade.min(100) as u8 };
+    // (asked by a hover event or the timer, it may come after the preview went)
+    let Some(h) = cx.try_global::<PreviewHost>().filter(|h| h.shown) else { return };
     let (rect, scale) = (h.rect, h.basis.map_or(1.0, |b| b.0));
     let Some((handle, preview_hwnd)) = h.made.as_ref().map(|m| (m.handle, m.hwnd)) else { return };
     let pointer = geo::cursor().map(|(x, y)| ((x - rect.left) as f32 / scale, (y - rect.top) as f32 / scale));
@@ -561,17 +568,34 @@ fn look_full(cx: &mut App) {
     if !on {
         h.full_rest = FullRest::default();
         h.full.hide();
+        h.full_timer = None;
         return;
     }
     let now = h.t0.elapsed().as_millis() as u64;
-    let Some(win) = h.full_rest.look(now, card).filter(|w| w.is_still()) else {
+    let win = h.full_rest.look(now, card, rest).filter(|w| w.is_still());
+    let due = h.full_rest.due_in(now, rest);
+    let timer = due.map(|ms| {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(ms)).await;
+            cx.update(look_full);
+        })
+    });
+    let h = host_g(cx);
+    h.full_timer = timer;
+    let Some(win) = win else {
         h.full.hide();
         return;
     };
     // (a window without a picture is asked for again at the next look: a call or two, and only while the pointer is on its card)
     if h.full.showing() != Some(win.hwnd) {
-        h.full.show(win.hwnd, &under);
+        h.full.show(win.hwnd, &under, look);
     }
+}
+
+/// The accent colour (0xRRGGBB): the one chosen in Settings, else Windows' own.
+fn accent(s: &Settings) -> u32 {
+    use rf_win::accent;
+    accent::parse_hex(&s.accent_color).or_else(|| accent::system_palette().map(|p| p.base())).unwrap_or(0x0078D4)
 }
 
 /// A card was clicked: its window is brought forward with the switcher's activation sequence (it may wait up to a quarter of a second
@@ -751,6 +775,8 @@ impl PreviewView {
             if self.hover != Some(i) {
                 self.hover = Some(i);
                 cx.notify();
+                // (after this view's update: the look reads the view)
+                cx.defer(look_full);
             }
         } else if self.hover == Some(i) {
             self.hover = None;
@@ -927,6 +953,9 @@ mod tests {
     #[test]
     fn the_full_size_window_is_off_until_asked_for() {
         assert!(!crate::settings::Settings::default().dock_preview_full);
+        assert!(!crate::settings::Settings::default().dock_preview_full_border);
+        assert_eq!(crate::settings::Settings::default().dock_preview_full_fade, 0, "the other windows stay as they are");
+        assert_eq!(u64::from(crate::settings::Settings::default().dock_preview_full_ms), rf_win::dock::preview::FULL_REST_MS);
         assert!(!crate::settings::Settings::parse_lenient_pub("theme = \"dark\"\n").unwrap().dock_preview_full, "a file from before it: off");
         let on = crate::settings::Settings { dock_preview_full: true, ..Default::default() };
         assert!(crate::settings::Settings::parse_lenient_pub(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_preview_full, "on survives a save and a load");

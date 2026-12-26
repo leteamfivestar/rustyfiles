@@ -597,8 +597,10 @@ impl Layout {
     }
 }
 
-/// How long the pointer rests on a card before its window is shown at full size (`Settings::dock_preview_full`).
+/// How long the pointer rests on a card before its window is shown at full size, unless Settings says otherwise
+/// (`Settings::dock_preview_full_ms`), and the longest wait that can be set.
 pub const FULL_REST_MS: u64 = 400;
+pub const FULL_REST_MAX_MS: u64 = 10_000;
 /// How long the pointer may be on no card before the full-size window goes: longer than the way across the gap between two cards.
 pub const FULL_LEAVE_MS: u64 = 200;
 
@@ -618,8 +620,8 @@ impl<K> Default for FullRest<K> {
 }
 
 impl<K: Copy + PartialEq> FullRest<K> {
-    /// The pointer is on `card` at `now` (ms): the one to show from now on, if any.
-    pub fn look(&mut self, now: u64, card: Option<K>) -> Option<K> {
+    /// The pointer is on `card` at `now` (ms), and a first one is shown after `rest` ms: the one to show from now on, if any.
+    pub fn look(&mut self, now: u64, card: Option<K>, rest: u64) -> Option<K> {
         match card {
             Some(k) => {
                 self.left_at = None;
@@ -628,7 +630,7 @@ impl<K: Copy + PartialEq> FullRest<K> {
                     _ => now,
                 };
                 self.resting = Some((k, since));
-                if self.shown.is_some() || now.saturating_sub(since) >= FULL_REST_MS {
+                if self.shown.is_some() || now.saturating_sub(since) >= rest {
                     self.shown = Some(k);
                 }
             }
@@ -641,6 +643,12 @@ impl<K: Copy + PartialEq> FullRest<K> {
             }
         }
         self.shown
+    }
+
+    /// How long from `now` until the card the pointer rests on is due; `None` when nothing waits.
+    pub fn due_in(&self, now: u64, rest: u64) -> Option<u64> {
+        let (_, since) = self.resting.filter(|_| self.shown.is_none())?;
+        Some((since + rest).saturating_sub(now))
     }
 }
 
@@ -670,14 +678,28 @@ mod tests {
     fn a_window_is_shown_at_full_size_after_a_rest_and_the_next_card_s_at_once() {
         use super::{FULL_LEAVE_MS, FULL_REST_MS, FullRest};
         let mut r = FullRest::default();
-        assert_eq!(r.look(0, Some(1)), None);
-        assert_eq!(r.look(FULL_REST_MS - 1, Some(1)), None, "not rested long enough");
-        assert_eq!(r.look(FULL_REST_MS, Some(1)), Some(1));
-        assert_eq!(r.look(FULL_REST_MS + 100, None), Some(1), "crossing the gap between two cards");
-        assert_eq!(r.look(FULL_REST_MS + 200, Some(2)), Some(2), "the next card does not wait");
-        assert_eq!(r.look(1_000, None), Some(2));
-        assert_eq!(r.look(1_000 + FULL_LEAVE_MS, None), None, "left");
-        assert_eq!(r.look(1_300, Some(2)), None, "a new rest begins");
+        const REST: u64 = FULL_REST_MS;
+        assert_eq!(r.look(0, Some(1), REST), None);
+        assert_eq!(r.due_in(100, REST), Some(REST - 100));
+        assert_eq!(r.look(REST - 1, Some(1), REST), None, "not rested long enough");
+        assert_eq!(r.look(REST, Some(1), REST), Some(1));
+        assert_eq!(r.due_in(REST, REST), None, "nothing waits while one is shown");
+        assert_eq!(r.look(REST + 100, None, REST), Some(1), "crossing the gap between two cards");
+        assert_eq!(r.look(REST + 200, Some(2), REST), Some(2), "the next card does not wait");
+        assert_eq!(r.look(1_000, None, REST), Some(2));
+        assert_eq!(r.look(1_000 + FULL_LEAVE_MS, None, REST), None, "left");
+        assert_eq!(r.due_in(1_250, REST), None, "on no card");
+        assert_eq!(r.look(1_300, Some(2), REST), None, "a new rest begins");
+    }
+
+    #[test]
+    fn the_full_size_wait_is_the_one_that_was_set() {
+        use super::FullRest;
+        assert_eq!(FullRest::default().look(5, Some(1), 0), Some(1), "0: at once");
+        let mut r = FullRest::default();
+        assert_eq!(r.look(0, Some(1), 1_234), None);
+        assert_eq!(r.look(1_233, Some(1), 1_234), None);
+        assert_eq!(r.look(1_234, Some(1), 1_234), Some(1));
     }
 
     #[test]
@@ -685,7 +707,7 @@ mod tests {
         use super::{FULL_REST_MS, FullRest};
         let mut r = FullRest::default();
         for i in 0..10u64 {
-            assert_eq!(r.look(i * (FULL_REST_MS / 2), Some(i % 2)), None);
+            assert_eq!(r.look(i * (FULL_REST_MS / 2), Some(i % 2), FULL_REST_MS), None);
         }
     }
 

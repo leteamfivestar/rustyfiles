@@ -2567,6 +2567,13 @@ pub struct Settings {
     pub dock_preview_near: bool,
     /// Resting the pointer on a window's card in the hover preview shows that window at full size where it stands (off by default).
     pub dock_preview_full: bool,
+    /// How long the pointer rests on a card before that window is shown, in ms (0: at once; at most 10000 where it is applied).
+    pub dock_preview_full_ms: u16,
+    /// A frame in the accent colour around the window shown at full size (off by default).
+    pub dock_preview_full_border: bool,
+    /// How see-through the other windows are while a window is shown at full size, in percent (0: not at all, the default; 100: only
+    /// the desktop is left).
+    pub dock_preview_full_fade: u16,
     /// Apps never shown in the dock: program file names or app names, separated by commas (the same request).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub dock_ignored_apps: String,
@@ -3422,6 +3429,9 @@ impl Default for Settings {
             dock_preview_close_ms: 300,
             dock_preview_near: false,
             dock_preview_full: false,
+            dock_preview_full_ms: 400,
+            dock_preview_full_border: false,
+            dock_preview_full_fade: 0,
             dock_ignored_apps: String::new(),
             dock_fullscreen_ignored_apps: String::new(),
             dock_search: DockSearch::Field,
