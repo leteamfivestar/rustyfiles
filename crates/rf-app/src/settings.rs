@@ -72,7 +72,8 @@ impl SettingsExt for Settings {
         WINDOWS_PLACEHOLDER_ICONS.store(self.windows_placeholder_icons.as_u8(), Ordering::Relaxed);
         SOLID_CLEARTYPE.store(self.solid_cleartype, Ordering::Relaxed);
         EXPLORER_METRICS.store(self.windows_file_explorer_theme && self.explorer_metrics, Ordering::Relaxed);
-        COMPACT_MENUS.store(self.windows_file_explorer_theme && self.compact_menus, Ordering::Relaxed);
+        COMPACT_MENUS.store(self.compact_menus, Ordering::Relaxed);
+        HEATMAP_DATE.store(u8::from(self.heatmap_date == HeatDate::Modified), Ordering::Relaxed);
         self.apply_text_size();
         COMMAND_BAR_HEIGHT.store(self.command_bar_height, Ordering::Relaxed);
         DOCK_ON_SIDE.store(self.dock_position.is_vertical(), Ordering::Relaxed);
@@ -291,9 +292,10 @@ pub(crate) fn refresh_interface_font(cx: &mut App) -> SharedString {
     family
 }
 
-/// Effective font family for the dock islands and panels: follows the app's `font`, trimmed (`None` when unset or blank).
+/// Effective font family for the dock islands and panels: follows the app's `font`, trimmed (`None` when unset or blank, or when the
+/// Dock is to keep Windows' own).
 pub fn effective_dock_font(s: &Settings) -> Option<String> {
-    s.font.as_deref().map(str::trim).filter(|f| !f.is_empty()).map(str::to_string)
+    s.font.as_deref().map(str::trim).filter(|f| !f.is_empty() && !s.dock_windows_font).map(str::to_string)
 }
 
 /// Rasterize the common pack icons before the next paint. A new pack (or a new light/dark variant)
@@ -366,14 +368,13 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     }
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
     let theme_changed = s.theme != old.theme;
-    std::thread::spawn(move || {
-        s.save();
+    s.save_in_background(move |s| {
         // after the save, or DirectLook reads the old value (two tray icons once background mode was turned on)
         if directlook_reload {
             crate::look::ipc::send(crate::look::ipc::Msg::Reload, false);
         }
         // after the save: the dock process reads the file when it is told to reload
-        crate::dock::control::sync_process(&s);
+        crate::dock::control::sync_process(s);
     });
     // (Ferry follows its settings: started, stopped, started anew, or shown to others differently)
     crate::ferry::apply(cx);
@@ -415,10 +416,9 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         if SERIAL.load(Ordering::Relaxed) == mine {
             cx.update(|cx| {
                 let snapshot = cx.global::<Settings>().clone();
-                std::thread::spawn(move || {
-                    snapshot.save();
+                snapshot.save_in_background(|snapshot| {
                     // the running dock takes the look from the file: tell it, or it hears of a slider only at its next look at the file
-                    crate::dock::control::sync_process(&snapshot);
+                    crate::dock::control::sync_process(snapshot);
                 });
             });
         }
@@ -617,6 +617,14 @@ mod tests {
         let s = Settings { dock_leave_win_shift_s: true, dock_leave_win_v: true, ..Default::default() };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert!(back.dock_leave_win_shift_s && back.dock_leave_win_v);
+    }
+
+    #[test]
+    fn clip_keep_pins_is_off_by_default_also_with_the_history_on() {
+        assert!(!Settings::default().clip_keep_pins);
+        assert!(!Settings::parse_lenient("shell_clip_panel = true\n").unwrap().clip_keep_pins);
+        let custom = Settings { clip_keep_pins: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().clip_keep_pins);
     }
 
     #[test]
@@ -1948,6 +1956,7 @@ mod hidden_recent_tests {
         assert_eq!(super::effective_dock_font(&super::Settings::default()), None);
         assert_eq!(super::effective_dock_font(&super::Settings { font: Some("   ".into()), ..Default::default() }), None);
         assert_eq!(super::effective_dock_font(&super::Settings { font: Some(" GoldmanUI ".into()), ..Default::default() }), Some("GoldmanUI".into()));
+        assert_eq!(super::effective_dock_font(&super::Settings { font: Some("GoldmanUI".into()), dock_windows_font: true, ..Default::default() }), None);
     }
 
     /// Measurement for the perf review (finding 3): `cargo test -p rf-app --lib settings_parse_timing --release -- --ignored --nocapture`

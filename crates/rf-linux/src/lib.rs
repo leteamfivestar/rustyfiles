@@ -11,6 +11,7 @@ pub mod collate;
 pub mod convert_documents;
 pub mod dbus;
 pub mod discovery;
+pub use rf_core::elf;
 pub mod desktop_icon;
 mod devices;
 pub mod rotate_image;
@@ -31,6 +32,7 @@ pub mod sftp;
 pub mod tr;
 pub mod mpegts;
 pub mod openwith;
+pub mod pe;
 pub mod platform;
 pub mod propcols;
 pub mod recent;
@@ -137,6 +139,19 @@ mod tests {
         assert_eq!(default_fm::without_us(other), other);
         let entry = default_fm::entry_text("/usr/bin/rustyfiles");
         assert!(entry.contains("MimeType=inode/directory;") && entry.contains("Exec=\"/usr/bin/rustyfiles\" %U"));
+        assert!(!entry.contains("StartupWMClass"), "the package's entry is the one the window belongs to");
+    }
+
+    #[test]
+    fn an_older_default_fm_entry_gives_the_window_back_to_the_package_entry() {
+        let file = std::env::temp_dir().join(format!("rf-entry-test-{}.desktop", std::process::id()));
+        let now = default_fm::entry_text("/opt/rf/rustyfiles");
+        std::fs::write(&file, format!("{now}StartupWMClass=com.rustyfiles.linux\n")).unwrap();
+        assert!(default_fm::drop_window_class(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
+        assert!(!default_fm::drop_window_class(&file), "nothing left to change");
+        let _ = std::fs::remove_file(&file);
+        assert!(!default_fm::drop_window_class(&file), "no entry of our own");
     }
 
     #[test]

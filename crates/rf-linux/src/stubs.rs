@@ -233,6 +233,7 @@ pub mod ctxmenu {
         Items(Vec<PathBuf>),
         One(PathBuf),
         Background(PathBuf),
+        Desktop(PathBuf),
     }
 
     pub fn parse_label(s: &str) -> (String, Option<String>, Option<char>) {
@@ -287,6 +288,9 @@ pub mod default_fm {
     // The default file manager on Linux is the program of `inode/directory` in mimeapps.list, set with `xdg-mime` (issue 2).
     pub const DESKTOP_ID: &str = "com.rustyfiles.linux.desktop";
 
+    /// What the entries written for one user used to say as well; see [`entry_text`].
+    const WINDOW_CLASS_LINE: &str = "StartupWMClass=com.rustyfiles.linux\n";
+
     fn query() -> Option<String> {
         let out = std::process::Command::new("xdg-mime").args(["query", "default", "inode/directory"]).output().ok()?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -295,15 +299,18 @@ pub mod default_fm {
 
     fn installed_entry() -> bool {
         let mut roots = vec![dirs::data_dir().unwrap_or_default()];
-        let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        let sys = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
         roots.extend(sys.split(':').map(PathBuf::from));
         roots.iter().any(|d| d.join("applications").join(DESKTOP_ID).is_file())
     }
 
     /// The desktop entry, written for this user when no package installed one (a build run from its folder).
+    /// It names no `StartupWMClass`: the package's own `rustyfiles.desktop` names it, and with two entries claiming the window GNOME
+    /// took this one, so a pinned rustyfiles got a second icon in the dock. Alone, this entry is found by its file name, which is the
+    /// window's app id.
     pub fn entry_text(exe: &str) -> String {
         format!(
-            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\nStartupWMClass=com.rustyfiles.linux\n"
+            "[Desktop Entry]\nType=Application\nName=RustyFiles\nGenericName=File Manager\nExec=\"{exe}\" %U\nIcon=rustyfiles\nTerminal=false\nCategories=System;FileTools;FileManager;Utility;Core;\nMimeType=inode/directory;\n"
         )
     }
 
@@ -356,7 +363,14 @@ pub mod default_fm {
         }
         Ok(())
     }
-    pub fn heal(_exe: &str, _classes: &str) -> bool { false }
+    /// At a start: an entry an older version wrote for this user still claims the window (see [`entry_text`]). Only that line goes.
+    pub fn heal(_exe: &str, _classes: &str) -> bool {
+        dirs::data_dir().is_some_and(|d| drop_window_class(&d.join("applications").join(DESKTOP_ID)))
+    }
+    pub(crate) fn drop_window_class(entry: &std::path::Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(entry) else { return false };
+        text.contains(WINDOW_CLASS_LINE) && std::fs::write(entry, text.replace(WINDOW_CLASS_LINE, "")).is_ok()
+    }
     pub fn add_archives(_exe: &str, _classes: &str) -> bool { false }
     pub fn set_app_icon(_icon: Option<&str>, _classes: &str) -> bool { false }
     pub fn forwarded_recently(_arg: &str) -> bool { false }
@@ -431,6 +445,7 @@ pub mod dnd {
     pub fn drag_asked() {}
     pub fn our_drag_running() -> bool { false }
     pub fn drag_out(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
+    pub fn drag_out_with_picture(_owner: isize, _ui_thread: u32, _paths: &[PathBuf], _picture: Option<(crate::thumbs::Bgra, (i32, i32))>) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn drag_out_copy_only(_owner: isize, _ui_thread: u32, _paths: &[PathBuf]) -> anyhow::Result<DropEffect> { Ok(DropEffect(0)) }
     pub fn mark_copy_only(_items: &[PathBuf], _for_how_long: std::time::Duration) {}
     pub fn drag_out_deferred(
@@ -799,6 +814,7 @@ pub mod keys {
     pub fn ctrl_down() -> bool { false }
     pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
+    pub fn let_go_of_stale_modifiers() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
     pub fn unshifted_char(_vk: u16) -> Option<String> { None }
 }
@@ -1403,7 +1419,7 @@ pub mod switcher {
     pub mod source {
         use std::path::PathBuf;
         pub fn exe_of(_pid: u32) -> Option<PathBuf> { None }
-        pub fn is_on_current_virtual_desktop(_h: isize) -> bool { true }
+        pub fn launch_may_use(_h: isize) -> bool { true }
     }
 }
 
@@ -1438,11 +1454,7 @@ pub mod taskbar_autohide {
 }
 pub mod taskbar_hide {}
 
-pub mod taskbar_progress {
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    pub enum State { None, Busy, Normal(f32), Paused(f32), Error(f32) }
-    pub fn set(_hwnd: isize, _state: State) {}
-}
+pub use crate::dbus::taskbar_progress;
 
 pub mod tasklist {}
 pub mod toasts {}
@@ -1927,8 +1939,11 @@ pub mod remote {
         if is_sftp(dir_url) { sftp::upload_tree_as(local, dir_url, name) } else { Err(unsupported()) }
     }
     // (as rf-win's remote.rs: an SFTP server tells names apart by case, an FTP server does not)
+    pub fn name_key(dir_url: &str, name: &str) -> String {
+        if is_sftp(dir_url) { name.to_owned() } else { name.to_lowercase() }
+    }
     pub fn same_name(dir_url: &str, a: &str, b: &str) -> bool {
-        if is_sftp(dir_url) { a == b } else { a.to_lowercase() == b.to_lowercase() }
+        name_key(dir_url, a) == name_key(dir_url, b)
     }
     pub fn kept_name(name: &str, is_dir: bool, taken: &dyn Fn(&str) -> bool) -> String {
         let (stem, ext) = match name.rfind('.') {

@@ -381,7 +381,8 @@ fn hold_between_same_kind(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathB
     match (shown, next) {
         (Some((old, a)), Some((new, b))) => {
             let kind = icons::category(a);
-            kind == icons::category(b) && (kind != Category::Image || old != new
+            kind == icons::category(b) && (old != new || a.is_cloud_placeholder() == b.is_cloud_placeholder())
+                && (kind != Category::Image || old != new
                 || (a.size == b.size && a.modified_ms == b.modified_ms && a.created_ms == b.created_ms))
         }
         _ => false,
@@ -410,6 +411,8 @@ enum TargetDecision {
 fn target_decision(shown: &Option<(PathBuf, Entry)>, next: &Option<(PathBuf, Entry)>) -> TargetDecision {
     match (shown, next) {
         (Some((a, ea)), Some((b, eb))) if a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size
+            // Downloading or freeing a cloud file can leave both dates and its size unchanged (#1745).
+            && ea.is_cloud_placeholder() == eb.is_cloud_placeholder()
             && (ea.created_ms == eb.created_ms || icons::category(eb) != Category::Image) => {
             if ea.shown() == eb.shown() { TargetDecision::Same } else { TargetDecision::Renamed }
         }
@@ -767,14 +770,9 @@ impl Preview {
     }
 
     fn maybe_autoplay(&mut self, path: &Path, cat: Category, playable: bool, real: Option<&PathBuf>, window: &Window, cx: &mut Context<Self>) {
-        if !playable
-            || !matches!(cat, Category::Video)
-            || self.is_hidden()
-            || self.player.is_some()
-            || self._autoplay_task.is_some()
-            || real.is_none()
-            || !cx.global::<crate::settings::Settings>().preview_autoplay_video
-        {
+        let s = cx.global::<crate::settings::Settings>();
+        let Some(video) = should_autoplay(cat, s.preview_autoplay_video, s.preview_autoplay_audio) else { return };
+        if !playable || self.is_hidden() || self.player.is_some() || self._autoplay_task.is_some() || real.is_none() {
             return;
         }
         let Some(owner) = Self::owner(window) else { return };
@@ -787,7 +785,7 @@ impl Preview {
                     return;
                 }
                 if pv.target.as_ref().is_some_and(|(p, _)| *p == target_path) && pv.real_of(&target_path).is_some() {
-                    pv.player_start(true, owner, cx);
+                    pv.player_start(video, owner, cx);
                 }
             });
         }));
@@ -1166,6 +1164,48 @@ impl Preview {
             .map(|secs| secs as f64);
         let bar_cell = self.player.as_ref().map(|pl| pl.bar.clone()).unwrap_or_default();
         let bar_for_click = bar_cell.clone();
+        // Reuse the grid's isolated helper and cache for audio waveforms (#6383); falls back to the thin bar while loading.
+        // (under the same switch as the grid's: reading one starts a helper process, and it is off by default)
+        let wave = (!video && !self.in_archive && cx.global::<crate::settings::Settings>().sound_waves)
+            .then(|| self.target.as_ref())
+            .flatten()
+            .filter(|(_, e)| crate::sound_tiles::is_sound(e))
+            .and_then(|(path, e)| crate::sound_tiles::wave(path, e, cx.entity_id(), cx));
+        let wave_len = wave.as_ref().map(|w| f64::from(w.seconds)).filter(|&s| s > 0.0);
+        let has_wave = wave.as_ref().is_some_and(|w| !w.peaks.is_empty());
+        let seek_visual: AnyElement = match wave {
+            Some(w) if !w.peaks.is_empty() => {
+                let peaks = w.peaks;
+                let rest = p.text.opacity(0.22);
+                let accent = p.accent;
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        let Some((bars, pitch, bar_w)) = waveform_layout(width, peaks.len()) else { return };
+                        if height <= 0.0 {
+                            return;
+                        }
+                        let middle = f32::from(bounds.origin.y) + height / 2.0;
+                        for (i, value) in crate::sound_tiles::bar_heights(&peaks, bars).into_iter().enumerate() {
+                            let tall = ((0.12 + 0.88 * value) * height * 0.9).max(2.0);
+                            let left = f32::from(bounds.origin.x) + i as f32 * pitch;
+                            let color = if (i as f32 + 0.5) / bars as f32 <= frac { accent } else { rest };
+                            window.paint_quad(fill(Bounds::new(point(px(left), px(middle - tall / 2.0)), size(px(bar_w), px(tall))), color));
+                        }
+                    },
+                )
+                .size_full()
+                .into_any_element()
+            }
+            _ => div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(p.pressed)
+                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac)))
+                .into_any_element(),
+        };
         h_flex()
             .w_full()
             .h(px(36.))
@@ -1191,18 +1231,11 @@ impl Preview {
                 div()
                     .id("pl-seek")
                     .flex_1()
-                    .h(px(16.))
+                    .h(px(if has_wave { 32. } else { 16. }))
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(p.pressed)
-                            .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac))),
-                    )
+                    .child(seek_visual)
                     .child(
                         canvas(
                             move |bounds, _, _| bar_cell.set(Some(bounds)),
@@ -1236,7 +1269,7 @@ impl Preview {
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(format!("{} / {}", clock(pos), if dur > 0.0 { clock(dur) } else { known_len.map_or_else(|| "–".to_string(), clock) })),
+                    .child(format!("{} / {}", clock(pos), if dur > 0.0 { clock(dur) } else { known_len.or(wave_len).map_or_else(|| "–".to_string(), clock) })),
             )
             .into_any_element()
     }
@@ -1356,7 +1389,7 @@ impl Preview {
     fn property_rows(&self, path: &Path, e: &Entry, cx: &App) -> Vec<(&'static str, String)> {
         // (on request and not asked for yet: no size line, the button below asks for it)
         let waits = cx.global::<crate::settings::Settings>().preview_folder_size_on_request && self.folder_size.as_ref().is_none_or(|(fp, _)| fp != path);
-        let folder_size = if e.is_dir() && !crate::archive_view::is_browsable_path(path) && !waits {
+        let folder_size = if e.is_dir() && crate::archive_view::folder_has_size(path) && !waits {
             let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
             Some(match &self.folder_size {
                 Some((fp, Some(fs))) if fp == path => {
@@ -1564,7 +1597,7 @@ impl Preview {
             // a folder inside an archive has no size on disk to walk; with "on request" set, it waits for the pane's button
             // (discussion 1127: a big folder or a share was walked just by being selected)
             let on_request = cx.global::<crate::settings::Settings>().preview_folder_size_on_request;
-            if e.is_dir() && !crate::archive_view::is_browsable_path(path) && !on_request {
+            if e.is_dir() && crate::archive_view::folder_has_size(path) && !on_request {
                 self.start_folder_size(path.clone(), cx);
             }
         }
@@ -1695,7 +1728,7 @@ pub(crate) fn item_property_rows(
 ) -> Vec<(&'static str, String)> {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut rows: Vec<(&'static str, String)> = vec![(t!("Tür"), icons::type_label(e).to_string())];
-    if e.is_dir() && !crate::archive_view::is_browsable_path(path) {
+    if e.is_dir() && crate::archive_view::folder_has_size(path) {
         if let Some(size) = folder_size {
             rows.push((t!("Boyut"), size));
         }
@@ -1771,6 +1804,10 @@ fn read_text_head(path: &Path) -> Option<String> {
     // UTF-16 LE BOM: check before the null-byte binary sniff because ASCII characters in UTF-16 LE have zero high bytes.
     let s = if buf.starts_with(&[0xFF, 0xFE]) {
         let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else if buf.starts_with(&[0xFE, 0xFF]) {
+        // (the same with the bytes of each letter the other way round)
+        let u: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u)
     } else if buf.iter().take(4096).filter(|&&b| b == 0).count() > 2 {
         return None; // binary
@@ -1935,7 +1972,7 @@ impl Preview {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let _ = cx.update(|cx| {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
+                snapshot.save_in_background(|_| {});
             });
         }));
         cx.notify();
@@ -2129,7 +2166,7 @@ impl Preview {
         let hash_section: Option<AnyElement> = if e.is_dir() {
             // a folder's size on request (discussion 1127): the button until it is asked for
             let asked = self.folder_size.as_ref().is_some_and(|(fp, _)| *fp == path);
-            (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && !crate::archive_view::is_browsable_path(&path)).then(|| {
+            (cx.global::<crate::settings::Settings>().preview_folder_size_on_request && !asked && crate::archive_view::folder_has_size(&path)).then(|| {
                 let path2 = path.clone();
                 div()
                     .id("folder-size-btn")
@@ -2637,7 +2674,8 @@ mod tests {
     fn the_pane_asks_for_a_programs_and_shortcuts_own_icon_at_256_px() {
         use super::{has_picture_to_ask, pane_ask_px};
         let file = |name: &str| Entry::new(name, EntryKind::File, 0, 0, 0, 0);
-        for name in ["setup.exe", "tool.scr", "Game.lnk", "docs.url"] {
+        // Installers also have a per-file icon in the list and the preview pane (issue 6436).
+        for name in ["setup.exe", "tool.scr", "Game.lnk", "docs.url", "data.msi", "setup.appinstaller"] {
             let e = file(name);
             assert!(has_picture_to_ask(&e), "{name}: its icon is its own picture");
             assert_eq!(pane_ask_px(&e, 1280), 256, "{name}: asked at Windows' largest icon, not at the box");
@@ -2647,10 +2685,23 @@ mod tests {
         assert!(has_picture_to_ask(&photo));
         assert_eq!(pane_ask_px(&photo, 384), 384);
         // a type icon is no picture to ask for, and neither is a folder named like a program
-        for e in [file("lib.dll"), file("data.msi"), file("notes.txt"), Entry::new("setup.exe", EntryKind::Dir, 0, 0, 0, 0x10)] {
+        for e in [file("lib.dll"), file("notes.txt"), Entry::new("setup.exe", EntryKind::Dir, 0, 0, 0, 0x10)] {
             assert!(!has_picture_to_ask(&e), "{}", e.name);
             assert_eq!(pane_ask_px(&e, 384), 384, "{}", e.name);
         }
+    }
+
+    #[test]
+    fn online_only_changes_reload_the_selected_photo() {
+        use rf_core::{Entry, EntryKind, attrs};
+        let photo = |flags| Some((std::path::PathBuf::from("a.jpg"), Entry::new("a.jpg", EntryKind::File, 4096, 0, 0, flags)));
+        let local = photo(0);
+        let cloud = photo(attrs::RECALL_ON_DATA_ACCESS);
+        for (old, new) in [(&local, &cloud), (&cloud, &local)] {
+            assert_eq!(super::target_decision(old, new), super::TargetDecision::New);
+            assert!(!super::hold_between_same_kind(old, new));
+        }
+        assert_eq!(super::target_decision(&cloud, &photo(attrs::OFFLINE)), super::TargetDecision::Same);
     }
 
     /// Issue 3526: after a rename the listing arrives under the new name at the same path, size and time.
@@ -2781,8 +2832,31 @@ mod tests {
 
         let bin = dir.join("sample.bin");
         std::fs::write(&bin, [0u8, 1, 0, 2, 0, 3, 4]).unwrap();
+        let be = dir.join("be.txt");
+        std::fs::write(&be, "\u{feff}Merhaba dünya\nikinci".encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>()).unwrap();
+        assert_eq!(super::read_text_head(&be).as_deref(), Some("Merhaba dünya\nikinci"));
         assert_eq!(super::read_text_head(&bin), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autoplay_follows_video_and_audio_switches() {
+        use super::Category;
+        assert_eq!(super::should_autoplay(Category::Video, false, false), None);
+        assert_eq!(super::should_autoplay(Category::Video, true, false), Some(true));
+        assert_eq!(super::should_autoplay(Category::Audio, false, false), None);
+        assert_eq!(super::should_autoplay(Category::Audio, true, false), None);
+        assert_eq!(super::should_autoplay(Category::Audio, false, true), Some(false));
+        assert_eq!(super::should_autoplay(Category::Image, true, true), None);
+    }
+}
+
+/// Whether `cat` should autoplay in the preview pane: `Some(true)` for video, `Some(false)` for audio, or `None` (issue 6383).
+fn should_autoplay(cat: Category, video: bool, audio: bool) -> Option<bool> {
+    match cat {
+        Category::Video if video => Some(true),
+        Category::Audio if audio => Some(false),
+        _ => None,
     }
 }
 
@@ -2811,4 +2885,45 @@ fn clipped_bounds(bounds: Bounds<Pixels>, mask: Bounds<Pixels>) -> Option<Bounds
 /// otherwise ran past its pane's edges or stayed visible off-pane at 1x1.
 fn visible_part(bounds: Bounds<Pixels>, window: &Window) -> Option<Bounds<Pixels>> {
     clipped_bounds(bounds, window.content_mask().bounds)
+}
+
+/// Bar count, pitch, and bar width for the preview pane's audio waveform (#6383).
+/// Returns `None` when there is no room or no peaks to draw.
+fn waveform_layout(width: f32, peak_count: usize) -> Option<(usize, f32, f32)> {
+    const BAR: f32 = 2.0;
+    const GAP: f32 = 2.0;
+    if width <= 0.0 || peak_count == 0 {
+        return None;
+    }
+    let bars = ((width / (BAR + GAP)) as usize).clamp(1, peak_count);
+    let pitch = width / bars as f32;
+    let bar_w = (pitch - GAP).max(1.0);
+    Some((bars, pitch, bar_w))
+}
+
+#[cfg(test)]
+mod waveform_layout_tests {
+    use super::waveform_layout;
+
+    #[test]
+    fn empty_width_or_peaks_draws_nothing() {
+        assert_eq!(waveform_layout(0.0, 150), None);
+        assert_eq!(waveform_layout(-10.0, 150), None);
+        assert_eq!(waveform_layout(120.0, 0), None);
+    }
+
+    #[test]
+    fn bars_fit_width_and_never_exceed_peaks() {
+        let (bars, pitch, bar_w) = waveform_layout(200.0, 150).unwrap();
+        assert_eq!(bars, 50);
+        assert!((pitch - 4.0).abs() < 1e-4);
+        assert!((bar_w - 2.0).abs() < 1e-4);
+
+        let (bars, _, _) = waveform_layout(1000.0, 150).unwrap();
+        assert_eq!(bars, 150);
+
+        let (bars, _, bar_w) = waveform_layout(2.0, 150).unwrap();
+        assert_eq!(bars, 1);
+        assert!(bar_w >= 1.0);
+    }
 }

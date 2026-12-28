@@ -80,6 +80,7 @@
 pub mod appmenu;
 pub mod attention;
 pub mod badges;
+pub mod toolbar;
 pub mod band;
 pub mod band_backdrop;
 pub mod calendar;
@@ -111,6 +112,7 @@ pub mod linkicon;
 pub mod magnify;
 pub mod model;
 pub mod monitors;
+mod msilink;
 pub mod ownpins;
 pub mod panel;
 pub mod pinorder;

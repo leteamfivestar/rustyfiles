@@ -1186,7 +1186,9 @@ impl Render for LeftIsland {
         // its window, a right click opens its menu, as on the middle island; a running one has the middle island's mark under it.
         // One in the hand is dimmed, with a line where it would go among the others.
         let dragged = self.carry.as_ref().filter(|c| c.moving).map(|c| (c.index, c.target));
-        let accent: Hsla = rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+        let accent_rgb = cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent);
+        let accent: Hsla = rgb(accent_rgb).into();
+        let active_accent = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_active_accent);
         let launchers = (self.pins_n > 0)
             .then(|| super::host::middle_island_on(self.mon, cx).map(|m| m.read(cx).left_pins(24.0 * k * scale_factor)))
             .flatten()
@@ -1205,7 +1207,7 @@ impl Render for LeftIsland {
                     let mon = self.mon;
                     let (running, in_front) = (app.running(), app.active);
                     let (dw, dh) = super::look::running_dot_size(in_front);
-                    let dot = pal.running_dot(in_front).hsla();
+                    let dot = super::look::running_mark_color(pal, in_front, accent_rgb, active_accent).hsla();
                     let pin_mag = mag_at(pins_base + i as f32 * (PIN + PIN_GAP) + PIN / 2.0);
                     let pk = k * pin_mag;
                     let face: AnyElement = match picture {
@@ -1230,7 +1232,9 @@ impl Render for LeftIsland {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .map(|d| super::middle::stand(d, edge, px((PIN * pin_mag - dw) / 2. * k), px(1. * k)))
+                                        // (as far under the 24 px icon as the middle island's marks are under theirs; it touched the
+                                        // icon before)
+                                        .map(|d| super::middle::stand(d, edge, px((PIN * pin_mag - dw) / 2. * k), px(((PIN - 24.) / 2. * pin_mag - super::middle::DOT_DROP) * k)))
                                         .when(!vertical, |d| d.w(px(dw * k)).h(px(dh * k)))
                                         .when(vertical, |d| d.w(px(dh * k)).h(px(dw * k)))
                                         .rounded_full()
@@ -1315,9 +1319,13 @@ impl Render for LeftIsland {
         // where an icon in the hand can go (`drop_hint.rs`: nothing at rest). The box is exactly the glass; the shared row has no
         // glass of its own (the middle island's does, and its hint is the middle island's).
         let hint = if merged { None } else { super::drop_hint::overlay(super::drop_hint::left(cx), pal, None, px(rf_win::dock::layout::radius() * k), true) };
-        (if merged { div().size_full() } else { super::host::island_box(pal, fallback, k).children(snow) })
+        let line = super::host::bar_line_side(cx);
+        (if merged { div().size_full() } else { super::host::island_box(pal, fallback, k, line).children(snow) })
             .relative()
             .children(hint)
+            // (flush on the bar's line the fill is a child of the box, `host::island_box`, and lies over the box's own highlight for
+            // files held over the island, below: the same highlight over that fill)
+            .when(!merged && line.is_some(), |d| d.child(div().absolute().inset_0().drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))))
             // a right click on the glass between and around the controls (or Shift+Right-click anywhere on the island): dock menu
             // (the controls are told from the glass by their boxes, `empty.rs::left_controls`, which mirror the row below: padding,
             // logo, gap, field; change one, change both)
