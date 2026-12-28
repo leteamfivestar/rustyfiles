@@ -658,7 +658,8 @@ impl MiddleIsland {
         let w = self.width();
         if (w - self.reported).abs() > 0.5 {
             self.reported = w;
-            super::host::set_width(self.mon, Kind::Middle, w, cx);
+            let low = rf_win::dock::thin::Squeeze::at(0.0);
+            super::host::set_middle_width(self.mon, w, icon_count(&self.slots) as f32 * ICON_REST * (1.0 - low.icon), cx);
         }
         cx.notify();
     }
