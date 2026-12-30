@@ -212,6 +212,9 @@ pub mod ctxmenu {
         pub deferred: Option<u8>,
     }
 
+    pub const MENU_NEW_FOLDER: u32 = 5;
+    pub const MENU_NEW_TEXT: u32 = 6;
+
     #[derive(Clone)]
     pub struct ExtraItem {
         pub id: u32,
@@ -260,13 +263,14 @@ pub mod ctxmenu {
     pub fn invoke_verb(_owner: isize, _target: &ShellTarget, _verb: &str, _screen: (i32, i32)) -> anyhow::Result<()> {
         Ok(())
     }
-    pub fn show_for_items(_owner: isize, _paths: &[PathBuf], _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub type HiddenLabelFilter = dyn Fn(&str) -> bool + Send;
+    pub fn show_for_items(_owner: isize, _paths: &[PathBuf], _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
-    pub fn show_for_one(_owner: isize, _path: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub fn show_for_one(_owner: isize, _path: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
-    pub fn show_for_background(_owner: isize, _dir: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem]) -> anyhow::Result<MenuOutcome> {
+    pub fn show_for_background(_owner: isize, _dir: &Path, _pt: (i32, i32), _extended: bool, _extras: &[ExtraItem], _hidden: Option<&HiddenLabelFilter>) -> anyhow::Result<MenuOutcome> {
         Ok(MenuOutcome::Dismissed)
     }
     pub fn show_simple(_owner: isize, _pt: (i32, i32), _extras: &[ExtraItem]) -> Option<u32> {
@@ -837,8 +841,6 @@ pub mod jumplists {}
 
 pub mod keys {
     pub fn shift_down() -> bool { false }
-    pub fn ctrl_down() -> bool { false }
-    pub fn alt_down() -> bool { false }
     pub fn left_button_down() -> bool { false }
     pub fn let_go_of_stale_modifiers() -> bool { false }
     pub fn shifted_char(_vk: u16) -> Option<String> { None }
@@ -949,6 +951,9 @@ pub mod network {
     /// Linux: the network places GVfs has connected ("docs on nas"), in the sidebar's Network section.
     pub fn network_shortcuts() -> Vec<(String, PathBuf)> { [crate::gvfs::mounts(), crate::kio::mounts()].concat() }
     pub fn map_drive_dialog(_owner: isize) {}
+    pub fn map_share_dialog(_owner: isize, _share: &str) {}
+    /// Windows' `\\server\share`: a path here is never one.
+    pub fn share_root(_p: &Path) -> Option<String> { None }
     pub fn disconnect_drive_dialog(_owner: isize) {}
     /// The Windows windows the Network menu starts. Linux has none of them: the menu's items do nothing here.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1320,6 +1325,7 @@ pub mod shellfolder {
     }
     pub fn is_namespace_name(_s: &str) -> bool { false }
     pub fn browsable(_s: &str) -> Option<Place> { None }
+    pub fn is_folder(_s: &str) -> bool { false }
     pub fn display_name(_parsing: &str) -> Option<String> { None }
     pub fn parent(_parsing: &str) -> Option<Place> { None }
     pub fn devices() -> Vec<ShellChild> { Vec::new() }
@@ -1872,7 +1878,6 @@ pub mod convert_video {
     pub use crate::ffmpeg_video::{Reporter, Stopped, available, run};
     pub fn encoders() -> rf_convert::Encoders { rf_convert::Encoders::default() }
     pub fn encoders_cached() -> rf_convert::Encoders { rf_convert::Encoders::default() }
-    pub fn default_options() -> rf_convert::VideoOptions { rf_convert::VideoOptions::default() }
 }
 
 pub mod thumb_disk {

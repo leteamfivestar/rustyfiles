@@ -116,6 +116,7 @@ pub mod monitors;
 mod msilink;
 pub mod ownpins;
 pub mod panel;
+pub mod pinargs;
 pub mod pinorder;
 pub mod pins;
 pub mod preview;

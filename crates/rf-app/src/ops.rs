@@ -20,7 +20,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::folder_view::{FolderView, RenameInput};
-use rf_win::ctxmenu::ExtraItem;
+use rf_win::ctxmenu::{ExtraItem, MENU_NEW_FOLDER, MENU_NEW_TEXT};
 
 #[cfg(windows)]
 use crate::hyperdrive::transfer::edit::{self, Edit};
@@ -135,8 +135,6 @@ const MENU_NEW_TAB: u32 = 1;
 const MENU_PIN: u32 = 2;
 const MENU_COPY_PATH: u32 = 3;
 const MENU_TERMINAL: u32 = 4;
-const MENU_NEW_FOLDER: u32 = 5;
-const MENU_NEW_TEXT: u32 = 6;
 const MENU_PASTE: u32 = 7;
 const MENU_TAG_BASE: u32 = 100;
 const MENU_EXTRACT_HERE: u32 = 10;
@@ -791,17 +789,34 @@ impl FolderView {
         if paths.is_empty() {
             return;
         }
-        let task = cx.background_spawn(async move {
+        cx.spawn_in(window, async move |this, cx| {
+            // A turn followed by another turn straight away: the thumbnails the first turn brought on, and the shell's property store,
+            // still hold the picture, and Windows refuses to replace it ("being used by another process", 0x80070020). Waiting is what
+            // answers that; asking at once and giving up is not. The wait is the executor's clock, so no worker stands still for it,
+            // and the thumbnails that hold the file are free to finish.
             let mut errors = Vec::new();
             for p in &paths {
-                if let Err(e) = rf_win::rotate::rotate(p, clockwise) {
-                    errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                let mut waited = 0u32;
+                loop {
+                    let one = p.clone();
+                    let attempt = cx.background_executor().spawn(async move { rf_win::rotate::rotate(&one, clockwise) }).await;
+                    match attempt {
+                        Ok(()) => break,
+                        // (five seconds: longer than a thumbnail takes, and short enough to say that a program has it open)
+                        Err(e) if rf_win::rotate::is_busy(&e) && waited < 50 => {
+                            waited += 1;
+                            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                            break;
+                        }
+                    }
+                }
+                if waited > 0 {
+                    log::warn!("rotate: waited {} ms for the file to be free: {}", waited * 100, p.display());
                 }
             }
-            errors
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let errors = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 if matches!(v.location(), rf_core::Location::Tag(_)) {
                     v.refresh(cx);
@@ -1660,6 +1675,14 @@ fn confirm_extension_change(old: &str, new: &str, dir: bool, window: &mut Window
     }
 }
 
+/// Whether the rename box losing the keyboard, or a press outside it, applies the name. Not while the box's own right-click menu is
+/// open (text_menu.rs), and not while a question of ours is up in this window: Tab goes on to the next item while the last rename is
+/// still under way, and its "In use" or "already exists" window then took the keyboard in the middle of the next name, which was
+/// applied half typed.
+fn leaving_applies(window: &Window, cx: &App) -> bool {
+    !crate::fluent_menu::is_open(cx) && !crate::prompt::is_open_over(window, cx)
+}
+
 impl FolderView {
 
     /// "Flatten folder": every file in the subfolders of `dir` moves up into `dir` (unique
@@ -1719,8 +1742,8 @@ impl FolderView {
                     crate::rtl::keep_edit_isolate(state, window, cx);
                 }
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
-                InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
+                // (not when the box's own right-click menu or a question of ours takes the keyboard, see `leaving_applies`)
+                InputEvent::Blur if leaving_applies(window, cx) => this.commit_rename(window, cx),
                 _ => {}
             });
             (RenameInput::Multi(inp), sub)
@@ -1733,8 +1756,8 @@ impl FolderView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
-                InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
+                // (not when the box's own right-click menu or a question of ours takes the keyboard, see `leaving_applies`)
+                InputEvent::Blur if leaving_applies(window, cx) => this.commit_rename(window, cx),
                 _ => {}
             });
             (RenameInput::Single(inp), sub)
@@ -1754,7 +1777,7 @@ impl FolderView {
             }
             return;
         }
-        if self.renaming.is_some() && !crate::fluent_menu::is_open(cx) {
+        if self.renaming.is_some() && leaving_applies(window, cx) {
             self.commit_rename(window, cx);
         }
     }
@@ -2028,6 +2051,7 @@ impl FolderView {
         // the rows switched off in Settings › Context menu stay off here too (issue 620)
         let mp = cx.global::<crate::settings::Settings>().menu.clone();
         extra.retain(|i| classic_extra_shown(i.id, background, &mp));
+        let hidden = crate::ctx_menu::native_hidden_filter(&mp, &items, &dir);
         // (no terminal rows where no terminal can start, as in the right-click menu)
         if !crate::ctx_menu::can_open_terminal(&target_dir) {
             extra.retain(|i| i.id != MENU_TERMINAL && i.id != MENU_TERMINAL_ADMIN);
@@ -2056,9 +2080,9 @@ impl FolderView {
             #[cfg(not(windows))]
             let pos = (0, 0);
             let r = if background {
-                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_background(owner, &dir, pos, extended, &extra, hidden.as_deref())
             } else {
-                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra)
+                rf_win::ctxmenu::show_for_items(owner, &items, pos, extended, &extra, hidden.as_deref())
             };
             let r = r.unwrap_or_else(|e| {
                 log::warn!("context menu: {e:#}");
