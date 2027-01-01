@@ -784,13 +784,20 @@ fn context_menu_for(owner: HWND, target: &ShellTarget) -> anyhow::Result<(IConte
 /// [`invoke`]. Submenus that fill themselves on demand (Send to, Open with…) are initialised
 /// here. Call on the shell STA thread.
 pub fn build(owner: HWND, target: &ShellTarget, extended: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
-    build_ex(owner, target, extended, false)
+    build_ex(owner, target, extended, false, &|_| false)
 }
 
 /// [`build`], leaving for later the first-level submenus the shell fills only when they open ("Open with", "Cast to device"): they
 /// come back with [`ShellItem::deferred`] set and no items, and [`fill_deferred`] fills them. Call on the shell STA thread.
 pub fn build_deferring(owner: HWND, target: &ShellTarget) -> anyhow::Result<(u64, Vec<ShellItem>)> {
-    build_ex(owner, target, false, true)
+    build_ex(owner, target, false, true, &|_| false)
+}
+
+/// [`build`], or [`build_deferring`] with `defer`, for a menu that leaves out the rows whose label is `dropped`: their state is not
+/// waited for. WHY: Notepad++ has its command in Windows 11's new menu and in the classic one, where it can stay greyed out for good.
+/// The menu lists the new one, and was still held back by the whole wait for the other (0.4 s of 0.48 s, measured).
+pub fn build_without(owner: HWND, target: &ShellTarget, defer: bool, dropped: &dyn Fn(&str) -> bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+    build_ex(owner, target, false, defer, dropped)
 }
 
 /// Fills the submenus [`build_deferring`] left for later in session `session`: (their [`ShellItem::deferred`] number, their
@@ -857,6 +864,11 @@ fn needs_state_wait(items: &[ShellItem]) -> bool {
             needs_state_wait(&i.children)
         }
     })
+}
+
+/// [`needs_state_wait`] without the first-level rows whose label is `dropped`.
+fn needs_state_wait_without(items: &[ShellItem], dropped: &dyn Fn(&str) -> bool) -> bool {
+    items.iter().any(|i| needs_state_wait(std::slice::from_ref(i)) && !(i.children.is_empty() && dropped(&i.label)))
 }
 
 /// Copies the `enabled` and `checked` of the rows of `fresh` (same menu read again) onto `items`, by command id.
@@ -937,7 +949,7 @@ fn query_flags(place: Place, extended: bool, is_win11: bool) -> u32 {
     flags
 }
 
-fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool, dropped: &dyn Fn(&str) -> bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
     let _watch = crate::menuskip::watch(target);
     let (cm, place, site) = context_menu_for(owner, target)?;
     unsafe {
@@ -961,12 +973,12 @@ fn build_ex(owner: HWND, target: &ShellTarget, extended: bool, defer: bool) -> a
         // handler's own thread, on the live menu: File Explorer shows the menu long enough to see it, a menu read once does not.
         // Notepad++'s "Edit with Notepad++" stayed grey this way on some PCs (issues 1713, 1793, 2599). Poll in short steps and
         // return as soon as all greyed-out async items have updated.
-        if is_win11 && !items.is_empty() && needs_state_wait(&items) {
+        if is_win11 && !items.is_empty() && needs_state_wait_without(&items, dropped) {
             const STEP_MS: u64 = 25;
             // (a row that never leaves grey holds the whole menu back this long)
             const MAX_WAIT_MS: u64 = 300;
             let mut waited = 0;
-            while waited < MAX_WAIT_MS && needs_state_wait(&items) {
+            while waited < MAX_WAIT_MS && needs_state_wait_without(&items, dropped) {
                 pump_messages_for(STEP_MS);
                 waited += STEP_MS;
                 let fresh = read_menu(&cm, cm3.as_ref(), cm2.as_ref(), hmenu, 0, None);
@@ -1988,6 +2000,15 @@ mod tests {
     fn state_wait_only_for_unexplained_grey_rows() {
         assert!(!needs_state_wait(&[leaf(1, "open", true), leaf(2, "paste", false)]));
         assert!(needs_state_wait(&[leaf(1, "open", true), leaf(2, "", false)]));
+    }
+
+    #[test]
+    fn a_grey_row_the_menu_leaves_out_is_not_waited_for() {
+        let named = |id, label: &str| ShellItem { label: label.into(), ..leaf(id, "", false) };
+        let dropped = |label: &str| label == "Edit with Notepad++";
+        assert!(!super::needs_state_wait_without(&[leaf(1, "open", true), named(2, "Edit with Notepad++")], &dropped));
+        assert!(super::needs_state_wait_without(&[named(2, "Edit with Notepad++"), named(3, "New+")], &dropped), "the other row may still change");
+        assert!(super::needs_state_wait_without(&[named(2, "Edit with Notepad++")], &|_| false));
     }
 
     #[test]

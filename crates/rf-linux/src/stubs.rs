@@ -253,6 +253,9 @@ pub mod ctxmenu {
     pub fn build_deferring(_owner: isize, _target: &ShellTarget) -> anyhow::Result<(u64, Vec<ShellItem>)> {
         Ok((0, Vec::new()))
     }
+    pub fn build_without(_owner: isize, _target: &ShellTarget, _defer: bool, _dropped: &dyn Fn(&str) -> bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+        Ok((0, Vec::new()))
+    }
     pub fn fill_deferred(_session: u64) -> anyhow::Result<Vec<(u8, Vec<ShellItem>)>> {
         Ok(Vec::new())
     }

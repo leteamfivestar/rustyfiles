@@ -220,7 +220,8 @@ pub(crate) struct PreparedMenu {
 /// follows at once) and Windows 11's packaged commands. "Open with"'s handlers are read on their own background thread
 /// (issue 2115, 2756), so that submenu no longer waits behind this job: it used to be filled at the very end of it, behind a
 /// `CoCreateInstance` that can hang for good (issue 2713).
-fn start_menu_job(target: ShellTarget, pkg_items: Vec<PathBuf>, background: bool) -> MenuJob {
+fn start_menu_job(target: ShellTarget, pkg_items: Vec<PathBuf>, background: bool, prefs: &crate::settings::MenuPrefs) -> MenuJob {
+    let drops_twins = drops_classic_twins(prefs);
     let (tx, first) = oneshot::channel();
     // The submenus the shell fills only when they open ("Cast to device") are left out of the first answer and filled
     // right after it: filling one took 70–210 ms, and nothing of Windows' showed until it was done.
@@ -229,7 +230,9 @@ fn start_menu_job(target: ShellTarget, pkg_items: Vec<PathBuf>, background: bool
     rf_win::sta::run_menu(move |owner| {
         let packaged = packaged_commands(rf_win::pkgverbs::for_items(&pkg_for_menu, background));
         // (the empty area's menu fills "New" at once: its submenu is how "New" is told)
-        let built = if background { rf_win::ctxmenu::build(owner, &target, false) } else { rf_win::ctxmenu::build_deferring(owner, &target) };
+        // (the classic rows that go because the new menu has the same command: a grey one of them is not waited for)
+        let twins: Vec<String> = if drops_twins { packaged.iter().map(|p| plain_title(&p.title)).filter(|t| !t.is_empty()).collect() } else { Vec::new() };
+        let built = rf_win::ctxmenu::build_without(owner, &target, !background, &|label| twins.contains(&plain_title(label)));
         let built = built.map_err(|e| format!("{e:#}"));
         let later = built.as_ref().ok().filter(|(_, items)| items.iter().any(|i| i.deferred.is_some())).map(|(s, _)| *s);
         let _ = tx.send((built, packaged));
@@ -345,7 +348,7 @@ impl FolderView {
         let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
         let job = match self.prepared_menu.take() {
             Some(p) if !background && p.key == items && p.at.elapsed() < PREPARED_FOR => p.job,
-            _ => start_menu_job(target, pkg_items, background),
+            _ => start_menu_job(target, pkg_items, background, &cx.global::<crate::settings::Settings>().menu),
         };
         let pos = window.mouse_position();
         // With Windows' own rows under "Show more options" the menu opens at once: our rows are all there without them, those of the
@@ -579,7 +582,7 @@ impl FolderView {
 
     /// Builds the menu of `items` ahead, and builds it anew up to `renewals` times while the pointer rests and nothing used it.
     fn prepare_menu(&mut self, items: Vec<PathBuf>, renewals: u8, cx: &mut Context<Self>) {
-        let job = start_menu_job(ShellTarget::Items(items.clone()), items.clone(), false);
+        let job = start_menu_job(ShellTarget::Items(items.clone()), items.clone(), false, &cx.global::<crate::settings::Settings>().menu);
         let at = std::time::Instant::now();
         self.prepared_menu = Some(PreparedMenu { key: items.clone(), at, job });
         if renewals == 0 {
@@ -2853,6 +2856,11 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending, prefs: &crate::settings
     Pending::Ready(Rc::new(items))
 }
 
+/// Whether [`with_packaged`] drops a classic row whose command is in Windows 11's new menu too.
+fn drops_classic_twins(prefs: &crate::settings::MenuPrefs) -> bool {
+    !prefs.effective_prefer_classic() && prefs.effective_program_commands() != crate::settings::ProgramCommands::Classic
+}
+
 /// Whether the entry `saved` in `hidden_commands` hides the command listed as `key`. An entry saved while a damaged name was
 /// still shown as is ("�� emeditor ��", issue 5498) hides the command under its readable name too.
 pub(crate) fn hides(saved: &str, key: &str) -> bool {
@@ -3351,6 +3359,23 @@ mod program_commands_tests {
         // the sidebar's menu leaves them out too, and no separator is left hanging where one was
         let rows = vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::Separator, Item::action("Extract here...", MenuIcon::None, |_, _| {})];
         assert_eq!(titles(&Pending::Ready(Rc::new(without_hidden_commands(rows, &prefs, &[])))), ["Extract here..."]);
+    }
+
+    #[test]
+    fn classic_twins_are_dropped_only_where_the_new_menus_command_is_listed() {
+        let new = || vec![Packaged { id: 0, title: "Edit with Notepad++".into(), mnemonic: None, icon: None, enabled: true, sub: Vec::new(), family: String::new() }];
+        let classic = || Pending::Ready(Rc::new(vec![Item::action("Edit with &Notepad++", MenuIcon::None, |_, _| {})]));
+        for (program_commands, prefer_classic_commands, drops) in [
+            (ProgramCommands::Both, false, true),
+            (ProgramCommands::NewMenu, false, true),
+            (ProgramCommands::Both, true, false),
+            (ProgramCommands::Classic, false, false),
+        ] {
+            let prefs = MenuPrefs { program_commands, prefer_classic_commands, ..Default::default() };
+            assert_eq!(super::drops_classic_twins(&prefs), drops);
+            let classic_stays = titles(&with_packaged(new(), classic(), &prefs, &[])) == ["Edit with &Notepad++"];
+            assert_eq!(classic_stays, !drops, "{program_commands:?}, prefers the classic one: {prefer_classic_commands}");
+        }
     }
 
     #[test]
