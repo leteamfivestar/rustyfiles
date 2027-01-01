@@ -361,6 +361,9 @@ impl FolderView {
         let in_archive = if background { by_name(&dir) } else { items.iter().any(|p| p.parent().is_some_and(by_name)) };
         let menu_view = if inline_more || in_archive || rf_win::ftp::is_remote(&dir) || !cfg!(windows) {
             fluent_menu::show_context_holding(menu, pos, "more", window, cx)
+        } else if cx.global::<crate::settings::Settings>().menu.shell_rows_in_menu() {
+            // some of Windows' rows go above "Show more options" (issue 3112): the menu waits for them a moment, its row stays
+            fluent_menu::show_context(menu, pos, window, cx)
         } else {
             fluent_menu::show_context_at_once(menu, pos, act(&me, move |v, w, cx| v.show_native_menu(background, w, cx)), window, cx)
         };
@@ -497,8 +500,10 @@ impl FolderView {
                 }
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
                 let inline = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
+                let (pinned, more) = take_pinned(more, &cx.global::<crate::settings::Settings>().menu, &names);
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
+                        m.insert_before_pending("more", pinned, cx);
                         m.set_pending("more", more, cx);
                         m.set_pending("new", new, cx);
                         // Settings: shell extensions listed in the menu itself, not in a submenu
@@ -2874,6 +2879,30 @@ pub(crate) fn without_hidden_commands(items: Vec<Item>, prefs: &crate::settings:
     tidy_separators(items.into_iter().filter(|it| !is_hidden_command(it, prefs, names)).collect())
 }
 
+/// The commands pinned in Settings › Menu (`pinned_commands`, in that order) taken out of "Show more options", and what is left under
+/// it. Nothing is taken where all the shell's rows are listed in the menu anyway.
+pub(crate) fn take_pinned(more: Pending, prefs: &crate::settings::MenuPrefs, names: &[String]) -> (Vec<Item>, Pending) {
+    let Pending::Ready(items) = &more else { return (Vec::new(), more) };
+    if prefs.pinned_commands.is_empty() || prefs.effective_inline_more() {
+        return (Vec::new(), more);
+    }
+    // (the place in the list of a row that is pinned; by its whole name too, as in `is_hidden_command`)
+    let place = |it: &Item| {
+        let title = item_title(it)?;
+        let (key, whole) = (command_key(&title, names).0, plain_title(&title));
+        prefs.pinned_commands.iter().position(|h| hides(h, &key) || hides(h, &whole))
+    };
+    let (mut pinned, mut rest) = (Vec::new(), Vec::new());
+    for it in items.iter() {
+        match place(it) {
+            Some(at) => pinned.push((at, it.clone())),
+            None => rest.push(it.clone()),
+        }
+    }
+    pinned.sort_by_key(|(at, _)| *at);
+    (pinned.into_iter().map(|(_, it)| it).collect(), Pending::Ready(Rc::new(tidy_separators(rest))))
+}
+
 /// Explorer's access keys on our own rows (Discussion 721: "delete with D, new with W"), the letters of Windows' English menu, which
 /// Chinese, Japanese and Korean Windows show in brackets too; a row that already has one (from Windows' own menu) keeps it.
 pub(crate) fn own_access_keys(items: &mut [Item]) {
@@ -3278,7 +3307,7 @@ mod terminal_tests {
 
 #[cfg(test)]
 mod program_commands_tests {
-    use super::{Packaged, command_key, hides, item_title, plain_title, with_packaged, without_hidden_commands};
+    use super::{Packaged, command_key, hides, item_title, plain_title, take_pinned, with_packaged, without_hidden_commands};
     use crate::fluent_menu::{Item, MenuIcon, Pending};
     use crate::settings::{MenuPrefs, ProgramCommands};
     use std::rc::Rc;
@@ -3322,6 +3351,26 @@ mod program_commands_tests {
         // the sidebar's menu leaves them out too, and no separator is left hanging where one was
         let rows = vec![Item::action("&Hashes", MenuIcon::None, |_, _| {}), Item::Separator, Item::action("Extract here...", MenuIcon::None, |_, _| {})];
         assert_eq!(titles(&Pending::Ready(Rc::new(without_hidden_commands(rows, &prefs, &[])))), ["Extract here..."]);
+    }
+
+    #[test]
+    fn pinned_commands_leave_show_more_options_in_the_order_of_the_list() {
+        let more = || {
+            let row = |t: &'static str| Item::action(t, MenuIcon::None, |_, _| {});
+            Pending::Ready(Rc::new(vec![row("&Hashes"), Item::Separator, row("7-Zip"), Item::Separator, row("Compress to \"notes.zip\"")]))
+        };
+        let names = vec!["notes".to_string()];
+        let split = |prefs: &MenuPrefs| {
+            let (pinned, rest) = take_pinned(more(), prefs, &names);
+            (titles(&Pending::Ready(Rc::new(pinned))), titles(&rest))
+        };
+        let all = ["&Hashes", "-", "7-Zip", "-", "Compress to \"notes.zip\""].map(String::from).to_vec();
+        assert_eq!(split(&MenuPrefs::default()), (vec![], all.clone()));
+        let mut prefs = MenuPrefs { pinned_commands: vec![command_key("Compress to \"song.zip\"", &["song".into()]).0, "7-zip".into()], ..Default::default() };
+        assert_eq!(split(&prefs), (["Compress to \"notes.zip\"", "7-Zip"].map(String::from).to_vec(), vec!["&Hashes".to_string()]));
+        // everything is in the menu already
+        prefs.shell_submenu = false;
+        assert_eq!(split(&prefs), (vec![], all));
     }
 
     #[test]
@@ -3686,9 +3735,11 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                     Pending::Failed
                 }
             };
+            let (pinned, pending) = take_pinned(pending, &cx.global::<crate::settings::Settings>().menu, &names);
             let has_items = matches!(&pending, Pending::Ready(v) if !v.is_empty());
             if let Some(m) = menu.upgrade() {
                 m.update(cx, |m, cx| {
+                    m.insert_before_pending("more", pinned, cx);
                     m.set_pending("more", pending, cx);
                     // Settings: shell extensions listed in the menu itself, not in a submenu
                     if inline && has_items {

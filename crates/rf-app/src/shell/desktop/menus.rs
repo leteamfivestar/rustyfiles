@@ -535,8 +535,10 @@ impl DesktopView {
                 // (ours first, whatever the shell answered: they are there even when it did not)
                 let more = with_own(own.iter().map(|c| own_more_item(&me, c.clone())).collect(), more);
                 let inline = cx.global::<crate::settings::Settings>().menu.effective_inline_more();
+                let (pinned, more) = crate::ctx_menu::take_pinned(more, &cx.global::<crate::settings::Settings>().menu, &names);
                 if let Some(m) = menu.upgrade() {
                     m.update(cx, |m, cx| {
+                        m.insert_before_pending("more", pinned, cx);
                         m.set_pending("more", more, cx);
                         if background {
                             m.set_pending("new", new, cx);

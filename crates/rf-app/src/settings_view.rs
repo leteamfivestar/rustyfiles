@@ -3885,7 +3885,11 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Kapalıyken diğer uygulamaların öğeleri menünün sonunda listelenir.")),
         sw("shell-sub", p, s.menu.shell_submenu, |s, v| s.menu.shell_submenu = v),
     ));
-    v.push(hidden_commands_card(p, s));
+    // (with all of them listed in the menu there is nothing to choose)
+    if !s.menu.effective_inline_more() {
+        v.push(program_commands_card(p, s, true));
+    }
+    v.push(program_commands_card(p, s, false));
     v.push(section(p, t!("Görünüm")));
     // the icon buttons' row as ordinary rows (2026-12-14)
     v.push(card(
@@ -4269,10 +4273,13 @@ fn more_hidden_row(p: &Palette, bar_hidden: &[String]) -> AnyElement {
     sub(p, t!("Diğer menüsünden gizlenenler"), Some(t!("Bir komuta tıklayınca Diğer menüsünde gösterilmez; yeniden tıklayınca yine gösterilir. Çubuktan kaldırılan komutlar Diğer'e düşer.")), row.into_any_element())
 }
 
-fn hidden_commands_card(p: &Palette, s: &Settings) -> AnyElement {
+/// The programs' commands seen in menus, each to be clicked: the ones listed in the menu itself (`pin`, issue 3112) or the hidden ones.
+/// A command is in one of the two lists at most.
+fn program_commands_card(p: &Palette, s: &Settings, pin: bool) -> AnyElement {
     use crate::ctx_menu::CommandOrigin;
     let mut all: Vec<(String, String, Option<CommandOrigin>)> = crate::ctx_menu::seen_commands().into_iter().map(|(k, shown, o)| (k, shown, Some(o))).collect();
-    for h in &s.menu.hidden_commands {
+    let chosen = if pin { &s.menu.pinned_commands } else { &s.menu.hidden_commands };
+    for h in chosen {
         if !all.iter().any(|(k, _, _)| crate::ctx_menu::hides(h, k)) {
             all.push((h.clone(), rf_win::ctxmenu::readable_label(h).to_string(), None));
         }
@@ -4283,40 +4290,57 @@ fn hidden_commands_card(p: &Palette, s: &Settings) -> AnyElement {
         row = row.child(div().text_sm().text_color(p.text_tertiary).child(t!("Henüz bir menü açılmadı")));
     }
     for (i, (key, shown, origin)) in all.into_iter().enumerate() {
-        let off = s.menu.hidden_commands.iter().any(|h| crate::ctx_menu::hides(h, &key));
+        let on = chosen.iter().any(|h| crate::ctx_menu::hides(h, &key));
+        let mark = match (pin, on) {
+            (true, true) => L::Pin,
+            (true, false) => L::Ellipsis,
+            (false, true) => L::EyeOff,
+            (false, false) => L::Eye,
+        };
         let tip: SharedString = match origin {
             Some(CommandOrigin::NewMenu) => t!("Windows 11'in yeni menüsünden").into(),
             Some(CommandOrigin::Classic) => t!("Klasik menüden").into(),
+            None if pin => t!("Ana menüde").into(),
             None => t!("Gizli").into(),
         };
         row = row.child(
             h_flex()
-                .id(("cmd-hide", i))
+                .id((if pin { "cmd-pin" } else { "cmd-hide" }, i))
                 .h(px(28.))
                 .px_2p5()
                 .gap_1p5()
                 .items_center()
                 .rounded(theme::RADIUS_SM)
                 .border_1()
-                .border_color(if off { p.accent } else { p.border })
+                .border_color(if on { p.accent } else { p.border })
                 .bg(p.hover)
                 .text_sm()
-                .when(off, |d| d.text_color(p.text_secondary))
+                .when(on && !pin, |d| d.text_color(p.text_secondary))
                 .cursor_pointer()
                 .hover(|d| d.bg(p.pressed))
                 .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
-                .child(Icon::new(if off { L::EyeOff } else { L::Eye }).size(icon::SM))
+                .child(Icon::new(mark).size(icon::SM))
                 .child(div().max_w(px(260.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown))
                 .on_click(move |_, _, cx| {
                     let key = key.clone();
                     settings::update(cx, move |s| {
-                        if off {
-                            s.menu.hidden_commands.retain(|h| !crate::ctx_menu::hides(h, &key));
-                        } else if !s.menu.hidden_commands.contains(&key) {
-                            s.menu.hidden_commands.push(key);
+                        s.menu.hidden_commands.retain(|h| !crate::ctx_menu::hides(h, &key));
+                        s.menu.pinned_commands.retain(|h| !crate::ctx_menu::hides(h, &key));
+                        if !on {
+                            let list = if pin { &mut s.menu.pinned_commands } else { &mut s.menu.hidden_commands };
+                            list.push(key);
                         }
                     })
                 }),
+        );
+    }
+    if pin {
+        return card(
+            p,
+            L::Pin,
+            t!("Ana menüdeki program komutları"),
+            Some(t!("Bir komuta tıklayınca \"Diğer seçenekleri göster\" altından ana sağ tık menüsüne taşınır; yeniden tıklayınca geri döner. Burada rustyfiles açıldığından beri menülerde görülen komutlar ve seçtikleriniz var. Ana menüde komut varken menü 0,12 saniyeye kadar geç açılabilir.")),
+            row.into_any_element(),
         );
     }
     card(

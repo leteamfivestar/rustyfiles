@@ -684,7 +684,7 @@ fn present_menu(mut state: HostState, window: &mut Window, cx: &mut App) {
         let area = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
         let display = crate::theme::popup_display(window, cx);
         let wins = state.wins.clone();
-        let in_submenu = !cx.global::<crate::settings::Settings>().menu.effective_inline_more();
+        let in_submenu = !cx.global::<crate::settings::Settings>().menu.shell_rows_in_menu();
         view.update(cx, |m, _| {
             let late_shell = m.first_shell.take().is_some() || m.classic.is_some();
             let full_width = rows_may_join(late_shell, m.held.contains_key("more"), in_submenu);
@@ -1524,7 +1524,46 @@ fn keep_open_before_inlined(open: &[usize], inlined_at: Option<usize>) -> bool {
     }
 }
 
+/// `root` with `rows` above the lazy submenu `key` (at the end when it is not there), a line before them. Also where they start and how
+/// many rows came in, the line included. Pure.
+fn with_rows_before(root: &[Item], key: &str, rows: Vec<Item>) -> (Vec<Item>, usize, usize) {
+    let at = root.iter().position(|it| matches!(it, Item::Sub { items: Sub::Pending { key: k, .. }, .. } if *k == key)).unwrap_or(root.len());
+    let mut out: Vec<Item> = root[..at].to_vec();
+    if out.last().is_some_and(|l| !matches!(l, Item::Separator)) {
+        out.push(Item::Separator);
+    }
+    out.extend(rows);
+    let added = out.len() - at;
+    out.extend_from_slice(&root[at..]);
+    (out, at, added)
+}
+
 impl MenuView {
+    /// Puts `rows` into the menu itself, above the lazy submenu `key` (issue 3112). Call it before [`Self::set_pending`]: that one ends
+    /// the menu's wait for the shell, and takes the submenu's row out when nothing is left for it.
+    pub fn insert_before_pending(&mut self, key: &'static str, rows: Vec<Item>, cx: &mut Context<Self>) {
+        if rows.is_empty() {
+            return;
+        }
+        let (root, at, added) = with_rows_before(&self.root, key, rows);
+        self.root = Rc::new(root);
+        self.root_gen += 1;
+        // (the menu may be open already when the shell is slow: what is open or highlighted below the new rows stays so)
+        if let Some(open) = self.open.first_mut().filter(|ix| **ix >= at) {
+            *open += added;
+        }
+        if let Some((0, ix)) = &mut self.hl
+            && *ix >= at
+        {
+            *ix += added;
+        }
+        if let Some((ix, _)) = self.filled.as_mut().filter(|(ix, _)| *ix >= at) {
+            *ix += added;
+        }
+        self.glides.borrow_mut().clear();
+        cx.notify();
+    }
+
     /// Replaces the top-level items (a drop-down whose content arrives late).
     pub fn set_root(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         self.root = Rc::new(without_stray_separators(items));
@@ -2691,6 +2730,25 @@ mod tests {
         assert!(!press_too_soon(filled, Some(3), at + FILLED_REST), "from then on it is a press like any other");
         assert!(!press_too_soon(filled, Some(1), at), "another submenu");
         assert!(!press_too_soon(None, Some(3), at), "the rows were there when it opened");
+    }
+
+    #[test]
+    fn pinned_commands_are_listed_right_above_show_more_options() {
+        use super::{Item, MenuIcon, Sub, with_rows_before};
+        let row = |t: &'static str| Item::action(t, MenuIcon::None, |_, _| {});
+        let more = || Item::Sub { hint: None, mnemonic: None, label: "More".into(), icon: MenuIcon::None, items: Sub::Pending { key: "more", fallback: None }, click: None };
+        let names = |v: &[Item]| v.iter().map(|it| match it {
+            Item::Action { label, .. } | Item::Sub { label, .. } => label.to_string(),
+            _ => "-".into(),
+        }).collect::<Vec<_>>();
+        // the line already there is used, and what stands under the row stays there
+        let (v, at, added) = with_rows_before(&[row("Open"), Item::Separator, more(), row("Properties")], "more", vec![row("7-Zip")]);
+        assert_eq!((names(&v), at, added), (["Open", "-", "7-Zip", "More", "Properties"].map(String::from).to_vec(), 2, 1));
+        let (v, at, added) = with_rows_before(&[row("Open"), more()], "more", vec![row("7-Zip")]);
+        assert_eq!((names(&v), at, added), (["Open", "-", "7-Zip", "More"].map(String::from).to_vec(), 1, 2));
+        // the row is held back until something comes for it
+        let (v, ..) = with_rows_before(&[row("Open")], "more", vec![row("7-Zip")]);
+        assert_eq!(names(&v), ["Open", "-", "7-Zip"]);
     }
 
     #[test]
